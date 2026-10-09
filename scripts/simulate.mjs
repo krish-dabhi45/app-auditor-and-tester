@@ -1,0 +1,217 @@
+// Runs workflows/test-app.js with fake agents (no Claude, no devices): checks which steps run, in what order and in
+// parallel, for each scenario below — the audit stage (the default) and the fix stage. Run after every change to the
+// workflow: node scripts/simulate.mjs
+import fs from 'node:fs'
+const src = fs.readFileSync(new URL('../workflows/test-app.js', import.meta.url), 'utf8').replace(/^export const meta = /m, 'const meta = ')
+const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
+
+const st = (b = 0, p = 0) => ({ blocking: b, pendingDevice: p })
+const BR = (n) => Array.from({ length: n }, (_, i) => ({ name: `b${i + 1}`, nodes: [`N${i + 1}`] }))
+const SETUP = { ready: true, reason: '', projectDir: '/p/app', iosHost: true, hostOs: 'darwin', bundleId: 'com.x.app', applicationId: 'com.x.app', iosExecutable: 'Runner', baseline: 'analyze 2 issue(s); own tests 5 passed, 0 failed', baselineCommit: 'b0a5e11', iosApp: 'build/ios/iphonesimulator/My App.app', android: true, landscape: false, tablets: false }
+// what `audit check` hands the fix stage
+const FIX_SETUP = { ...SETUP, iosBase: 'IB', androidBase: 'AB', baselineDevices: ['ios-17', 'ios-se', 'ios-pro-max'], branches: BR(2), blocked: [] }
+async function sim(name, args, over = {}) {
+  const calls = [], logs = [], prompts = {}, active = new Set()
+  let maxPar = 0, maxWriters = 0
+  const overlaps = []
+  const fix = (args && (args.stage === 'fix' || args === 'fix'))
+  const def = (label) => {
+    if (label === 'setup') return fix ? FIX_SETUP : SETUP
+    if (label === 'map') return { nodes: 4, branches: BR(2), blocked: [] }
+    if (label === 'devices') return { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 }
+    if (/^explore \d/.test(label)) return { seen: 2, missed: [], added: [], filed: [] }
+    if (label.startsWith('consistency ios') || label === 'consistency android') return { compared: 2, regressions: [], table: 'N1: 0 regions — ok' }
+    if (label === 'test-quality probes') return { probed: ['b1: lib/a.dart:3 → N1 fits failed'], weak: [], rewritten: [] }
+    if (label === 'layout suspects') return { suspects: 2, proven: ['X1'], dismissed: ['lib/b.dart:9'], ...st() }
+    if (label === 'final fixes') return { fixed: [], ...st() }
+    if (label.startsWith('write ')) return { responsiveTests: 2, deviceOnly: [], flowTest: 'x', filed: [], ...st() }
+    if (label === 'tests gate') return { ok: true, summary: 'coverage ok' }
+    if (label.startsWith('test setup')) return { base: 'B', shards: [['a_flow_test.dart'], ['b_flow_test.dart'], ['c_flow_test.dart']], name: fix ? '\\b(N1)\\b' : '', runTests: true }
+    if (label === 'android setup A1') return { base: 'A1', shards: [], name: '', runTests: true }
+    if (label.startsWith('android setup')) return { base: 'A2', shards: [], name: '\\b(N1)\\b', runTests: true }
+    if (label === 'iOS cross-check setup') return { base: 'XB', shards: [], name: null, runTests: false } // the Android phase changed nothing
+    if (label.startsWith('test ')) return { testsRun: 5, passed: 5, failed: 0, testsFixed: [], filed: [], blocked: [], resolved: [], ...st() }
+    if (label.startsWith('merge')) return { merged: [], rejected: [], ...st() }
+    if (label.startsWith('plan fixes')) return { lanes: [], ...st() }
+    if (label.startsWith('fix ')) return { fixed: [], pendingDevice: [], outsideLane: [], ...st() }
+    if (label.startsWith('recheck')) return { rechecked: ['X5'], resolved: ['X5'], reopened: [], ...st() }
+    if (label.startsWith('senior QA') && label !== 'senior QA setup') return { scenarios: ['1'], filed: [], ...st() }
+    if (label.startsWith('final audit')) return { verdict: 'pass', passing: [], fixed: [], consistency: 'N1: 0 regions — ok', ...st() }
+    if (label === 'final checks') return { coverageOk: true, strayOk: true, ownTestsOk: true, analyzeOk: true, widgetOk: true, output: 'ok' }
+    if (label === 'audit report + close') return { summary: '- **Problems found:** 3', timing: 'paused' }
+    if (label.startsWith('report')) return { timing: 'ended', cleanup: 'cleanup: freed 1 MB' }
+    return 'done' // an agent without a schema returns its final text
+  }
+  const agent = async (prompt, opts = {}) => {
+    const label = opts.label || '?'
+    calls.push(label); prompts[label] = prompt
+    active.add(label); maxPar = Math.max(maxPar, active.size)
+    maxWriters = Math.max(maxWriters, [...active].filter((l) => l.startsWith('write ')).length)
+    if (active.size > 1) overlaps.push([...active].sort().join(' + '))
+    await new Promise((r) => setTimeout(r, /^explore \d/.test(label) ? 8 : 2))
+    active.delete(label)
+    const o = over[label]
+    return typeof o === 'function' ? o(calls.filter((c) => c === label).length) : o !== undefined ? o : def(label)
+  }
+  const parallel = async (fns) => Promise.all(fns.map((f) => f().catch(() => null)))
+  const fn = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', src)
+  const res = await fn(args, agent, parallel, () => {}, (l) => logs.push(l))
+  return { name, calls, logs, res, maxPar, maxWriters, overlaps, prompts }
+}
+const show = (x) => console.log(`\n## ${x.name}\n${x.calls.join(' | ')}\n→ stage=${x.res.stage} done=${x.res.done} maxParallel=${x.maxPar}`)
+const bad = (x) => Object.entries(x.prompts).filter(([, p]) => /undefined|\[object Object\]|NaN|\$\{/.test(p)).map(([l]) => l)
+const check = (cond, msg) => { if (!cond) { console.log(`   FAIL: ${msg}`); process.exitCode = 1 } else console.log(`   ok: ${msg}`) }
+const together = (x, a, b) => x.overlaps.some((o) => o.includes(a) && o.includes(b))
+const FIXING = (c) => /^(plan fixes|fix r|merge fixes|final|consistency|recheck)/.test(c)
+const FIX = { stage: 'fix' }
+
+// ───────────────────────────── the audit stage ─────────────────────────────
+let x = await sim('audit (no input): the whole audit, nothing fixed', undefined)
+show(x)
+check(x.res.stage === 'audit' && x.res.done === true && x.calls[0] === 'setup' && x.calls.at(-1) === 'audit report + close', 'starts with setup, ends with the report and close')
+check(!x.calls.some(FIXING), 'the audit plans, fixes, merges and finalizes nothing')
+check(/change NOTHING in the app/.test(x.prompts['test r1 iOS runner 1']) && /change NOTHING in the app/.test(x.prompts['senior QA 1']), 'every agent is told the audit changes nothing in the app')
+check(/\{"stage":"fix"\}/.test(x.res.nextStep) && /WAIT/.test(x.res.nextStep) && x.res.report === '/p/app/.pipeline/AUDIT_REPORT.md', 'it returns the report path and the next step: wait, then {"stage":"fix"}')
+check(together(x, 'devices', 'map'), 'the map and the device setup run at the same time')
+check(x.calls.indexOf('explore setup') < x.calls.indexOf('write b1'), 'one build for all explorers, finished before the writers run flutter test')
+check(together(x, 'explore 1', 'explore 2') && together(x, 'explore 1', 'write b1'), 'explorers on their own devices at once, while the tests are written')
+check(/Your branches: b1 \(N1\)/.test(x.prompts['explore 1']) && /Your branches: b2 \(N2\)/.test(x.prompts['explore 2']) && /baseline\/<Nn>-ios-17\.png/.test(x.prompts['explore 1']) && /baseline\/<Nn>-ios-se\.png/.test(x.prompts['explore 2']), 'each explorer has its own branches; baselines are named after the device')
+check(x.calls.indexOf('tests gate') > x.calls.indexOf('write b2') && x.calls.indexOf('tests gate') > x.calls.indexOf('explore 2'), 'the tests gate waits for the writers and the explorers')
+check(/results "<your scratchpad>\/w-b1\.json" --on widget/.test(x.prompts['write b1']) && /--kind </.test(x.prompts['write b1']) && /--impact "/.test(x.prompts['write b1']), 'writers record each result; every finding has a kind and a plain-words impact')
+check(together(x, 'test r1 iOS runner 1', 'test r1 iOS runner 3') && together(x, 'test r1 iOS runner 1', 'test-quality probes'), 'three iOS runners at once, with the test-quality probes')
+check(/worktrees\/probe/.test(x.prompts['test-quality probes']) && /qa-r1-9 \(allowed: test\/app_auditor_and_tester\/\*\*\)/.test(x.prompts['merge r1']) && /qa-r1-1 \(allowed: integration_test\/app_auditor_and_tester\/\*\*\)/.test(x.prompts['merge r1']), 'the probes break code only in their worktree; only their test files are merged')
+check(/--file-reporter json:"<your scratchpad>\/flow-S2\.json"/.test(x.prompts['test r1 iOS runner 2']) && /results "<that run's \.json report>" --on ios-se/.test(x.prompts['test r1 iOS runner 2']) && /results "<that run's \.json report>" --on android/.test(x.prompts['test A1 Android runner']), 'every runner records each test case\'s result on its device')
+check(together(x, 'senior QA 1', 'senior QA 3') && together(x, 'senior QA 1', 'layout suspects'), 'the iOS senior QA testers at once, with the layout suspects')
+check(/Run scenario\(s\) 1, 2, 7, 6 /.test(x.prompts['senior QA 1']) && /Run scenario\(s\) 3, 4, 8, 6 /.test(x.prompts['senior QA 2']) && /Run scenario\(s\) 5, 9, 6 /.test(x.prompts['senior QA 3']), 'the ten scenarios are split over the three iPhones (6 on each, 10 on Android)')
+check(/this is the iPhone SE: scenario 6 includes the largest iOS text size/.test(x.prompts['senior QA 2']) && /font_scale 2\.0/.test(x.prompts['senior QA Android']), 'largest text size: iPhone SE and Android')
+check(/then scenarios 7, 8, 9 and 10 the Android way/.test(x.prompts['senior QA Android']) && x.calls.indexOf('senior QA Android') > x.calls.indexOf('test A1 Android runner') && x.calls.indexOf('test A1 Android runner') > x.calls.indexOf('senior QA 3'), 'iOS first, then Android: every flow test, then what Android does differently')
+check(/never shut one down between rounds/.test(x.prompts['test setup r1']) && /use it as it is \(booted once for the whole Android phase\)/.test(x.prompts['test A1 Android runner']), 'simulators stay booted through the iOS phase, the emulator through the Android phase')
+check(/close and reopen the app \(`xcrun simctl terminate <udid> com\.x\.app` then `xcrun simctl launch/.test(x.prompts['senior QA 1']) && /am force-stop com\.x\.app/.test(x.prompts['senior QA Android']) && /to confirm a defect before filing it: reproduce it on a fresh install/.test(x.prompts['senior QA 2']), 'by hand the app is closed and reopened; a defect is confirmed on a fresh install')
+check(/stale "<its log>" --device S2 --platform ios --app com\.x\.app/.test(x.prompts['test r1 iOS runner 2']) && /device-reset S2/.test(x.prompts['test r1 iOS runner 2']) && /probe S1 --platform ios --app com\.x\.app/.test(x.prompts['explore 1']), 'every device agent gets the scripted stuck ladder for its own device')
+const close = x.prompts['audit report + close']
+check(/"iosBase":"B"/.test(close) && /"androidBase":"A1"/.test(close) && /"baselineDevices":\["ios-17","ios-se","ios-pro-max"\]/.test(close) && /runinfo set/.test(close), 'the close records what the fix stage needs: the bases and the baseline devices')
+check(/audit-report <that file>/.test(close) && /"devices":"iPhone 17 \(S1\), iPhone SE \(S2\), iPhone 17 Pro Max \(S3\), Android emulator af-standard"/.test(close) && /Real-user journeys by hand/.test(close) && /The tests themselves were tested/.test(close), 'the report lists the devices and only the scenarios that ran')
+check(/audit done/.test(close) && /cleanup "\/p\/app"` \(no --done, no --devices/.test(close) && /timing pause "audit report ready/.test(close) && /devices release/.test(close), 'the audit is recorded, leftovers cleaned, the devices kept, the run paused and released')
+check(/git status --porcelain -- \. ':!\.pipeline'/.test(x.prompts.setup) && /timing start audit/.test(x.prompts.setup), 'setup refuses uncommitted user work and starts the audit clock')
+check(/Build the app now, directly/.test(x.prompts.setup) && /never a reason to stop, ask, or wait/.test(x.prompts.setup) && /rm -rf build\/ios\/iphonesimulator/.test(x.prompts.setup) && /only case that stops you here is the build command itself failing/.test(x.prompts.setup), 'audit setup builds the app itself without asking; only a compile error stops it')
+check(/xcrun simctl install <udid> "build\/ios\/iphonesimulator\/My App\.app"/.test(x.prompts['explore setup']) && /CFBundleIdentifier/.test(x.prompts.setup) && /aapt2" dump packagename/.test(x.prompts.setup), 'the app ids and the installed app come from the build')
+check(bad(x).length === 0, `no undefined/NaN in any prompt ${bad(x).join(', ')}`)
+
+x = await sim('audit: uncommitted changes → stops after setup', undefined, { setup: { ...SETUP, ready: false, reason: 'uncommitted changes: commit or stash them, then run again' } })
+show(x); check(x.calls.join() === 'setup' && x.res.aborted && x.logs.some((l) => /uncommitted changes/.test(l)), 'nothing runs after a refused setup; the reason is logged')
+
+x = await sim('audit: setup dies → the locks it may hold are released', undefined, { setup: null })
+show(x); check(x.calls.join() === 'setup,release' && /devices release "\$\(pwd\)"/.test(x.prompts.release), 'a dead setup leaves no lock behind')
+
+x = await sim('audit: no tree → locks released, stops', undefined, { map: { nodes: 0, branches: [], blocked: [] } })
+show(x); check(x.calls.includes('release') && !x.calls.some((c) => c.startsWith('explore')) && x.res.aborted, 'releases the locks and stops before exploring')
+
+x = await sim('audit: five branches → at most three writers at once', undefined, { map: { nodes: 5, branches: BR(5), blocked: ['N5'] } })
+show(x); check(x.maxWriters === 3 && x.calls.filter((c) => c.startsWith('write ')).length === 5, 'all five branches get tests, never more than three writers at once')
+
+x = await sim('audit: low memory → one iOS runner; senior QA on the iPhone SE only', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 1500 }, 'test setup r1': { base: 'B', shards: [['a_flow_test.dart', 'b_flow_test.dart']], name: '', runTests: true } })
+show(x); check(x.calls.includes('test r1 iOS runner 1') && !x.calls.includes('test r1 iOS runner 2') && /simulator: iOS simulator S2/.test(x.prompts['senior QA 1']) && /scenario\(s\) 1, 2, 3, 4, 5, 6, 7, 8, 9 /.test(x.prompts['senior QA 1']), 'one runner; the one senior QA simulator is the smallest iPhone and runs every iOS scenario')
+
+x = await sim('audit: two simulators → scenarios split in two', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 2500 } })
+show(x); check(/simulator: iOS simulator S2/.test(x.prompts['senior QA 1']) && /simulator: iOS simulator S3/.test(x.prompts['senior QA 2']) && /1, 2, 3, 7, 6/.test(x.prompts['senior QA 1']) && /4, 5, 8, 9, 6/.test(x.prompts['senior QA 2']), 'the SE and the Pro Max split the scenarios')
+
+x = await sim('audit: no Mac (Linux) → Android only', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 } })
+show(x); check(!x.calls.some((c) => /iOS runner|senior QA \d|probes/.test(c)) && x.calls.includes('test A1 Android runner') && /the Android emulator — Android emulator/.test(x.prompts['explore 1']), 'explore and every test on the Android emulator')
+check(/the only one \(no iOS simulator here\)/.test(x.prompts['senior QA Android']) && /all ten scenarios/.test(x.prompts['senior QA Android']) && /"baselineDevices":\["android"\]/.test(x.prompts['audit report + close']), 'Android senior QA runs every scenario; the baselines are the emulator\'s')
+
+x = await sim('audit: explore setup fails → no explorers; no baselines recorded; logged', undefined, { 'explore setup': null })
+show(x); check(!x.calls.some((c) => /^explore \d/.test(c)) && x.calls.includes('write b1') && x.logs.some((l) => /exploring is skipped/.test(l)) && /"baselineDevices":\[\]/.test(x.prompts['audit report + close']), 'the writers still run; exploring is skipped and says why')
+
+x = await sim('audit: the tests gate fails → no device testing, the report is still written', undefined, { 'tests gate': { ok: false, summary: 'NOT COVERED: N3' } })
+show(x); check(!x.calls.some((c) => c.startsWith('test setup') || c.startsWith('senior QA')) && x.calls.at(-1) === 'audit report + close' && !/One automated journey/.test(x.prompts['audit report + close']), 'stops testing; the report says only what ran')
+
+x = await sim('audit: fewer flow files than runners → no runner without tests', undefined, { 'test setup r1': { base: 'B', shards: [['integration_test/app_auditor_and_tester/a_flow_test.dart'], [], []], name: '', runTests: true } })
+show(x); check(x.calls.includes('test r1 iOS runner 1') && !x.calls.includes('test r1 iOS runner 2') && !/qa-r1-2/.test(x.prompts['merge r1']), 'an empty shard starts no runner and is not merged')
+
+x = await sim('audit: no iPhone 17 could be made → the SE explores', undefined, { devices: { ios: { standard: '', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 } })
+show(x); check(/Your device: iOS simulator S2/.test(x.prompts['explore 1']) && !/-d  /.test(Object.values(x.prompts).join(' ')), 'explore uses the SE; no command with an empty device')
+
+x = await sim('audit: a note typed after the command', 'focus on the checkout screens')
+check(/The user's note for this run: "focus on the checkout screens"/.test(x.prompts.map) && x.res.stage === 'audit', 'free text becomes a note every agent reads; it is still the audit')
+
+// ───────────────────────────── the fix stage ─────────────────────────────
+x = await sim('fix: everything fixed', FIX)
+show(x)
+check(x.res.stage === 'fix' && x.res.done === true && x.calls.at(-1) === 'report + cleanup + release', 'the fix stage ends done with cleanup and release')
+check(/audit check/.test(x.prompts.setup) && /"stage":"fix"/.test(x.prompts.setup) && /timing start fix/.test(x.prompts.setup), 'setup refuses unless the code is what the audit tested; marks the stage; resumes the clock')
+check(/Build the app now, directly/.test(x.prompts.setup) && /never a reason to stop, ask, or wait/.test(x.prompts.setup), 'fix setup builds the app itself without asking')
+check(!x.calls.some((c) => c === 'map' || /^(explore|write |tests gate|senior QA|layout suspects|test-quality)/.test(c)), 'no re-mapping, re-exploring, re-writing or re-auditing')
+check(x.calls.indexOf('plan fixes r1') < x.calls.indexOf('test setup r1') && /affected IB/.test(x.prompts['test setup r1']), 'fixes first, then only the iOS tests the fixes affect since the audit\'s run')
+check(/affected AB/.test(x.prompts['android setup A1']) && /--name '\\b\(N1\)\\b'/.test(x.prompts['test r1 iOS runner 1']), 'Android: only what changed since the audit\'s Android run')
+check(together(x, 'consistency ios-17', 'consistency ios-se') && together(x, 'consistency ios-17', 'consistency ios-pro-max') && /baseline commit b0a5e11/.test(x.prompts['consistency ios-se']), 'the consistency check on every baseline device at once, against the audit\'s baseline')
+check(x.calls.indexOf('final fixes') < x.calls.indexOf('consistency setup') && x.calls.indexOf('final checks') === x.calls.indexOf('final audit + fix') + 1, 'final: code fixes, the consistency check, the verdict, then the separate script checks')
+check(/--done --devices/.test(x.prompts['report + cleanup + release']) && x.res.report === '/p/app/.pipeline/AUDIT_REPORT.md', 'done: full cleanup; the same report now shows each fix')
+check(bad(x).length === 0, `no undefined/NaN in any prompt ${bad(x).join(', ')}`)
+
+x = await sim('fix: "fix" typed after the command', 'fix')
+check(x.res.stage === 'fix' && /audit check/.test(x.prompts.setup), 'the word fix selects the fix stage')
+
+x = await sim('fix: the code changed since the audit → refused', FIX, { setup: { ...FIX_SETUP, ready: false, reason: 'the code changed since the audit — run the audit again' } })
+show(x); check(x.calls.join() === 'setup' && x.res.aborted && x.res.stage === 'fix', 'nothing runs when audit check refuses')
+
+const lanes = { lanes: [{ lane: 'lane1', files: ['lib/a.dart'], findings: ['X1'] }, { lane: 'lane2', files: ['lib/b.dart', 'lib/c.dart'], findings: ['X2', 'X3'] }], ...st(3) }
+x = await sim('fix: two lanes in parallel → round 2 re-runs only the affected tests', FIX, {
+  'plan fixes r1': lanes,
+  'fix r1 lane1': { fixed: ['X1'], pendingDevice: [], outsideLane: [], ...st(2) },
+  'fix r1 lane2': { fixed: ['X2'], pendingDevice: ['X3'], outsideLane: [], ...st(1) },
+  'merge fixes r1': { merged: [], rejected: [], ...st(1) },
+  'merge r1': { merged: [], rejected: [], ...st(1) }, // X3's flow test still fails
+  'merge r2': { merged: [], rejected: [], ...st(0) },
+})
+show(x)
+check(together(x, 'fix r1 lane1', 'fix r1 lane2'), 'the two lanes are fixed at the same time')
+check(/Your worktree: remove a leftover one[^\n]*worktrees\/fix-lane1[^\n]*-b fix-r1-lane1/.test(x.prompts['fix r1 lane1']) && /compare "<your scratchpad>\/before-lane1\.json" "<your scratchpad>\/after-lane1\.json"/.test(x.prompts['fix r1 lane1']), 'each lane fixes in its own worktree and proves no regression')
+check(/finding fixed <Xn> --cause "<file:line — what was wrong, in words>" --change/.test(x.prompts['fix r1 lane1']) && /by hand: <the exact steps/.test(x.prompts['fix r1 lane1']), 'fixers record the cause and fix; a by-hand fix waits for a device re-check')
+check(/fix-r1-lane2 \(allowed: lib\/b\.dart lib\/c\.dart test\/app_auditor_and_tester\/fix_X2_test\.dart test\/app_auditor_and_tester\/fix_X3_test\.dart\)/.test(x.prompts['merge fixes r1']) && /finding reopen <Xn>/.test(x.prompts['merge fixes r1']), 'the lanes are merged each against its own files; an unmerged lane\'s findings are reopened')
+check(/finding reopen <Xn> "<test name> still fails/.test(x.prompts['test r1 iOS runner 1']), 'a fix whose test still fails on the device is reopened')
+check(x.calls.includes('plan fixes r2') && /affected B/.test(x.prompts['test setup r2']) && !x.calls.some((c, i) => /Android/.test(c) && i < x.calls.indexOf('plan fixes r2')), 'round 2 fixes again and runs only the affected tests; no Android before the iOS phase ends')
+
+x = await sim('fix: a by-hand fix is re-checked on the device', FIX, { 'merge r1': { merged: [], rejected: [], ...st(1, 1) }, 'recheck r1 ios': { rechecked: ['X5'], resolved: ['X5'], reopened: [], ...st(0) } })
+show(x); check(x.calls.indexOf('recheck r1 ios') === x.calls.indexOf('merge r1') + 1 && /Fresh install/.test(x.prompts['recheck r1 ios']) && !x.calls.includes('plan fixes r2'), 'the re-check runs after the merge; resolved → no extra round')
+
+x = await sim('fix: round 2 changes nothing → stops, not done', FIX, {
+  'merge r1': { merged: [], rejected: [], ...st(2) }, 'plan fixes r2': { lanes: [], ...st(2) },
+  'test setup r2': { base: 'B2', shards: [], name: null, runTests: false },
+  'final audit + fix': { verdict: 'fail', passing: [], fixed: [], consistency: '', ...st(2) },
+})
+show(x); check(x.res.done === false && x.logs.some((l) => /nothing to re-run/.test(l)) && x.calls.includes('android setup A1'), 'no re-run without a change; Android still runs; not done')
+
+x = await sim('fix: an Android-only defect → fixed, then re-checked on iOS', FIX, {
+  'test A1 Android runner': { testsRun: 5, passed: 4, failed: 1, testsFixed: [], filed: ['X9'], blocked: [], resolved: [], ...st(1) },
+  'plan fixes rA1': { lanes: [{ lane: 'lane1', files: ['lib/home.dart'], findings: ['X9'] }], ...st(1) },
+  'fix rA1 lane1': { fixed: ['X9'], pendingDevice: ['X9'], outsideLane: [], ...st(1) },
+  'merge fixes rA1': { merged: [], rejected: [], ...st(1) },
+  'test A2 Android runner': { testsRun: 1, passed: 1, failed: 0, testsFixed: [], filed: [], blocked: [], resolved: ['X9'], ...st(0) },
+  'iOS cross-check setup': { base: 'XB', shards: [], name: '\\b(N1)\\b', runTests: true },
+})
+show(x)
+check(/affected A1/.test(x.prompts['android setup A2']) && /--name '\\b\(N1\)\\b'/.test(x.prompts['test A2 Android runner']), 'Android round 2 runs only the tests of the changed nodes')
+check(/emu kill/.test(x.prompts['iOS cross-check setup']) && /affected A1/.test(x.prompts['iOS cross-check setup']) && /-d S1 /.test(x.prompts['test iOS cross-check']) && /broken by an Android fix/.test(x.prompts['test iOS cross-check']), 'the emulator stopped; the iPhone 17 runs only what the Android fixes touched')
+check(/affected XB/.test(x.prompts['final audit + fix']) && x.res.done === true, 'the final audit compares iOS with the cross-check; done')
+
+x = await sim('fix: the Android lanes cannot fix the rest → no endless Android rounds', FIX, {
+  'test A1 Android runner': { testsRun: 5, passed: 4, failed: 1, testsFixed: [], filed: ['X9'], blocked: [], resolved: [], ...st(1) },
+  'final audit + fix': { verdict: 'fail', passing: [], fixed: [], consistency: '', ...st(1) },
+})
+show(x); check(x.calls.filter((c) => /^android setup/.test(c)).length === 1 && x.res.done === false, 'nothing a lane can fix → one Android round, not done')
+
+x = await sim('fix: consistency setup fails → not done; the final audit is told', FIX, { 'consistency setup': null })
+show(x); check(!x.calls.some((c) => /^consistency ios/.test(c)) && /The consistency check did not run/.test(x.prompts['final audit + fix']) && x.res.done === false && x.logs.some((l) => /consistency check ran on 0 of 3/.test(l)), 'without the consistency check the fix stage is not done')
+
+x = await sim('fix: the audit took no baselines → not done', FIX, { setup: { ...FIX_SETUP, baselineDevices: [] } })
+show(x); check(!x.calls.includes('consistency setup') && x.res.done === false && x.logs.some((l) => /no baseline screenshots/.test(l)), 'nothing proves the fixed screens look as before → not done')
+
+x = await sim('fix: a weak final check → not done', FIX, { 'final checks': { coverageOk: true, strayOk: true, ownTestsOk: false, analyzeOk: true, widgetOk: true, output: 'own tests: 1 newly failing' } })
+show(x); check(x.res.done === false && x.logs.some((l) => /app's own tests WORSE/.test(l)) && !/--done/.test(x.prompts['report + cleanup + release']), 'not done when the app\'s own tests got worse; the runner branches stay')
+
+x = await sim('fix: no Android emulator → not done', FIX, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 4000 } })
+show(x); check(x.res.done === false && !x.calls.some((c) => /Android/.test(c)) && x.logs.some((l) => /Android test pass did not run/.test(l)), 'an app with Android is not done without its Android pass')
+
+let threw = false
+try { await sim('an unknown stage', { stage: 'deploy' }) } catch (e) { threw = /unknown stage "deploy"/.test(e.message) }
+check(threw, 'an unknown stage is refused')

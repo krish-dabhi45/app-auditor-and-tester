@@ -1,0 +1,1732 @@
+#!/usr/bin/env node
+// app-auditor-and-tester's .pipeline/ state layer (forked from app-factory 0.26.0): the only writer of .pipeline/state.json.
+// Agents call it; nothing else edits the file. Run from the project directory. The app already exists and has no PRD
+// or contract: the "features" are the nodes of its tree (N1, N2, … — screens, tabs, dialogs, sheets), the "groups" are
+// the tree's branches, and each branch owns the lib/ files it uses.
+// The run
+//   init | claim | release   — the state, and one run per project at a time. The run lock and the device lock record the
+//                              Claude Code process that took them: a lock whose process has exited is taken over (and
+//                              logged); a live holder is never overridden
+//   timing start <stage> | timing pause <reason> | timing end [note] | timing — the run's timeline and per-phase time
+//   log <phase> <text...> | handoff <phase> <text...> | brief [phase] [lane1|lane2|lane3] | status | report <cleanup|run> <text...>
+//   stop <project> [--run <workflow run id>] [--sdk <dir>] | resume <project> — stop a run in the middle, keeping all work; take it back
+//   cleanup <project> [--done] [--devices --sdk <dir> --java <dir>] — the run's leftovers (worktrees, build output, caches,
+//                              probe copies, backup files; with --done the qa-r* branches; with --devices this Mac's
+//                              app-factory-* simulators and af-* emulators, only while this project holds the device lock).
+//                              Keeps the app, its tests, .pipeline state, screenshots and baselines (TESTCASES.md links to them)
+// The tree and the test cases
+//   tree <tree.json>         — registers the mapped tree: nodes, branches, their files; writes .pipeline/TREE.md
+//   node add <parentId> <screen|tab|dialog|sheet|drawer|state> <title...> -- <how it is reached...> | node seen <Nn> <shot> | node missed <Nn> <why...>
+//   feature <Nn> <failing|passing|blocked> [title, or for blocked the reason...]
+//   testcases [--root <dir>] — registers every test in test/app_auditor_and_tester/ and integration_test/app_auditor_and_tester/ (T1, T2, …)
+//   results <report.json> --on <widget|ios-se|ios-17|ios-pro-max|android> — each test's result from `flutter test --file-reporter json:<report.json>`
+//   compare <before.json> <after.json> — fails on a test that passed before a change and does not now (a fixer's regression check)
+//   coverage [--root <dir>]  — fails unless every node that is not blocked has a test named after it ("N12 …")
+//   affected <baseRef> [--root <dir>] — nodes whose files changed since baseRef (from the branches' files) → the tests to re-run
+//   shard <n> [--root <dir>] — splits integration_test/app_auditor_and_tester/*_flow_test.dart across n runners by size
+//   scope <baseRef>[..<branch>] <glob...> | stray [--root <dir>] — changed files inside the globs; nothing added outside the allowlist
+//   layout-lint [--root <dir>] — layout suspects in lib/ (responsive skill R1, R3, R5, R7, R12), unless marked // layout-ok: <why>
+// Findings (with TREE.md they feed .pipeline/TESTCASES.md: every test case, its results, every finding's cause and fix)
+//   finding add <Nn or -> <critical|major|minor> --kind <kind> [--impact "<what the user sees>" — required for critical/major] [--test "<the test that found it>"] <text...>
+//   finding reopen <Xn> <why...> — a fix that did not hold (or was not merged): open again, its fix kept in the history
+//   finding route <Xn> <lane1|lane2|lane3> — the fix planner's lanes: no file is in two lanes
+//   finding fixed <Xn> --cause "<file:line — what was wrong>" --change "<file:line — what changed>" --test "<test that failed before>" | --evidence "<by-hand proof>"
+//   finding resolve <Xn> [note...] (after finding fixed, or --no-fix "<evidence it is not a defect>")
+//   finding pending <Xn> <test name...> — fixed, only a device test can prove it | finding block <Xn> <reason...> — cause outside the code
+// The two stages: the audit writes the report and stops; the fix stage starts only on the code the audit tested
+//   runinfo set <file.json> | runinfo — values the fix stage needs from the audit (bases, branches, baseline devices, stage)
+//   audit done | audit check — records the audited commit | refuses unless HEAD is it (or a stopped fix stage's commits on it), tree clean
+//   audit-report <file.json> ({devices, scenarios}) — .pipeline/AUDIT_REPORT.md, rewritten from the records on every write
+// Devices
+//   devices claim <project> | devices release <project> | devices status — one machine-wide lock on the shared simulators and emulators
+//   unblock [--root <dir>] [--flutter <flutter>] — removes the lock files that make git or flutter wait (stale index.lock,
+//                              flutter's startup lockfile) and prunes worktrees whose folder is gone: never waited for
+//   host | freemem | freedisk [<dir>] — iOS available here; memory the devices can use (MB); free disk (GB)
+//   stale <log> [--minutes 10] [--device <id> --platform ios|android --app <id> --sdk <dir>] — a device test run: finished, running or stalled
+//   probe <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>] — by hand: device up, app running, a hash of the screen
+//   app-restart <udid|serial> --platform ios|android --app <id> [--sdk <dir>] — stuck, first: stops that device's flutter processes and the app
+//   device-reset <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>] — stuck again: the plugin's own device only — stops what
+//                              drives it, shuts it down, erases it, boots it; prints free memory before and after
+//   Every write also rewrites .pipeline/PROGRESS.md, TREE.md and TESTCASES.md, the human-readable views. selftest tests it all.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import assert from 'node:assert/strict'
+import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process'
+import crypto from 'node:crypto'
+import { find as findTools } from './configure.mjs'
+
+const dir = () => path.resolve(process.env.PIPELINE_DIR || '.pipeline')
+const file = () => path.join(dir(), 'state.json')
+const load = () => {
+  if (!fs.existsSync(file())) throw new Error(`no ${file()} — run: init`)
+  return JSON.parse(fs.readFileSync(file(), 'utf8'))
+}
+const save = (s) => {
+  const tmp = `${file()}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 2))
+  fs.renameSync(tmp, file())
+  fs.writeFileSync(path.join(dir(), 'PROGRESS.md'), progress(s))
+  if (s.tree) { fs.writeFileSync(path.join(dir(), 'TREE.md'), treeMd(s)); fs.writeFileSync(path.join(dir(), 'TESTCASES.md'), testcasesMd(s)) }
+  if (s.reportMeta) fs.writeFileSync(path.join(dir(), 'AUDIT_REPORT.md'), auditReportMd(s))
+}
+const now = () => process.env.PIPELINE_NOW || new Date().toISOString() // PIPELINE_NOW: fixed clock for the self-test
+const mins = (a, b) => Math.max(0, (new Date(b) - new Date(a)) / 60000)
+const dur = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${Math.round(m)} min`)
+
+// The run's timeline. A call that starts while a run is open is the same run continuing (the design import then the
+// contract step, or the build call after the questions); after a pause it is a resume. If nothing was logged for
+// INTERRUPT_MIN minutes, the earlier call died — that gap is recorded as an interruption, not as working time.
+// ponytail: a gap threshold, not a run id — workflow scripts cannot read the clock or make ids; raise it if one step can be silent longer.
+const INTERRUPT_MIN = 30
+function lastActivity(s) {
+  return [...(s.timing || []).map((t) => t.at), ...Object.values(s.spans || {}).map((x) => x.last)].sort().pop()
+}
+function timingSummary(s) {
+  let start = null, end = null, paused = 0, stopped = 0, byUser = 0, pauseAt = null, stopAt = null
+  const lines = []
+  for (const t of s.timing || []) {
+    if (t.event === 'start') { start ||= t.at; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} started (${t.note})`) }
+    if (t.event === 'pause') { pauseAt = t.at; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} paused: ${t.note}`) }
+    if (t.event === 'stop') { stopAt = t.at; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} stopped ${t.note}`) }
+    if (t.event === 'resume' && stopAt) { const m = mins(stopAt, t.at); byUser += m; stopAt = null; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} resumed (${t.note}) after being stopped for ${dur(m)}`) }
+    else if (t.event === 'resume') { const m = pauseAt ? mins(pauseAt, t.at) : 0; paused += m; pauseAt = null; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} resumed (${t.note}) after ${dur(m)}`) }
+    if (t.event === 'interrupted') { stopped += t.minutes; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} restarted after an interruption of ${dur(t.minutes)} (no activity since ${t.since.slice(11, 16)})`) }
+    if (t.event === 'end') { end = t.at; lines.push(`- ${t.at.slice(0, 16).replace('T', ' ')} ended${t.note ? ` (${t.note})` : ''}`) }
+  }
+  if (!start) return { text: 'not started', lines: [] }
+  const until = end || pauseAt || stopAt || now()
+  const elapsed = mins(start, until)
+  const active = elapsed - paused - stopped - byUser
+  const state = end ? 'ended' : stopAt ? 'stopped by the user' : pauseAt ? 'paused' : 'running'
+  return { text: `${state} · elapsed ${dur(elapsed)} · working ${dur(active)} · paused for questions ${dur(paused)}${byUser ? ` · stopped by the user ${dur(byUser)}` : ''}${stopped ? ` · interrupted ${dur(stopped)}` : ''}`, lines }
+}
+const hhmm = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+// The human view: rewritten on every write, so an open editor tab shows the run as it happens.
+function progress(s) {
+  const passing = s.features.filter((f) => f.status === 'passing').length
+  const open = s.findings.filter((f) => f.status === 'open')
+  const shotDir = path.join(dir(), 'screenshots')
+  const shots = fs.existsSync(shotDir) ? fs.readdirSync(shotDir).filter((f) => f.endsWith('.png')).sort().slice(-6) : []
+  return [
+    '# Pipeline progress',
+    `Updated ${hhmm(now())} — this file is rewritten on every pipeline step. Lock: ${fs.existsSync(lock()) ? 'run active' : 'free'}.`,
+    '',
+    `## Timing — ${timingSummary(s).text}`,
+    ...timingSummary(s).lines,
+    ...(s.spans && Object.keys(s.spans).length
+      ? ['', '| Phase | First activity | Last activity | Time spent |', '|---|---|---|---|', ...Object.entries(s.spans).sort((x, y) => x[1].first.localeCompare(y[1].first)).map(([k, v]) => `| ${k} | ${hhmm(v.first)} | ${hhmm(v.last)} | ${dur(v.busy || 0)} |`),
+        '', 'Time spent = from each activity line of that phase to the next line of any phase (gaps over 30 min are interruptions, not counted). Test rounds reuse the same phase names, so first and last activity span several rounds; the time-spent column does not, and it adds up to the working time.']
+      : []),
+    '',
+    `## Activity (newest first)`,
+    ...(s.log || []).slice(-20).reverse().map((l) => `- ${hhmm(l.at)} **${l.phase}** — ${cap(l.text, 300)}`),
+    '',
+    `## Acceptance criteria: ${passing}/${s.features.length} passing${s.features.some((f) => f.status === 'blocked') ? `, ${s.features.filter((f) => f.status === 'blocked').length} blocked` : ''}`,
+    ...s.features.map((f) => `- ${f.status === 'passing' ? '✅' : f.status === 'blocked' ? '🚫' : '❌'} ${f.id} ${f.title}${f.blocked ? ` — BLOCKED: ${f.blocked}` : ''}`),
+    '',
+    `## Open findings (${open.length})`,
+    ...open.map((f) => `- ${f.id} [${f.severity}]${f.owner ? ` @${f.owner}` : ''} (${f.feature}) ${cap(f.text, 400)}`),
+    '',
+    ...(s.findings.some((f) => f.status === 'blocked') ? ['## Blocked findings (cause outside the code — for you)', ...s.findings.filter((f) => f.status === 'blocked').map((f) => `- ${f.id} (${f.feature}) ${cap(f.text, 300)} — ${cap(f.note || '', 300)}`), ''] : []),
+    ...Object.entries(s.reports || {}).flatMap(([k, r]) => [`## ${{ cleanup: 'Cleanup', run: 'Run report (measured from the agents\' transcripts)' }[k]} — ${hhmm(r.at)}`, r.text, '']),
+    '## Handoffs (newest first)',
+    ...s.handoffs.slice(-8).reverse().map((h) => `- ${hhmm(h.at)} **${h.phase}** — ${cap(h.text, 400)}`),
+    '',
+    '## Latest screenshots',
+    ...shots.map((f) => `![${f}](screenshots/${f})`),
+    '',
+  ].join('\n')
+}
+const cap = (t, n = 2000) => (t.length > n ? `${t.slice(0, n)}… [truncated]` : t)
+
+const lock = () => path.join(dir(), 'RUN.lock')
+// what kind of problem a finding is — the audit report groups by it
+const FINDING_KINDS = ['layout', 'text', 'keyboard', 'tap-target', 'crash', 'navigation', 'data', 'platform', 'permission', 'appearance', 'offline', 'hang', 'test', 'other']
+// the fix planner routes each finding to a lane so no file is in two lanes; the parallel fixers each take one lane
+const OWNERS = ['lane1', 'lane2', 'lane3']
+
+// Who holds a lock: the Claude Code process the command runs under — the nearest ancestor whose executable is `claude`
+// (measured in VS Code: zsh → …/native-binary/claude → Code Helper; workflow agents run inside that process). A lock whose
+// process has exited belongs to a dead run and is taken over; a live holder is never overridden. No claude ancestor (a
+// plain terminal, Windows, a lock app-factory wrote without a pid) → no pid → never taken over, as before.
+export function claudePid(start = process.ppid, ps = (p) => run1('ps', ['-o', 'ppid=,comm=', '-p', String(p)])) {
+  if (process.env.APP_FACTORY_HOLDER) return +process.env.APP_FACTORY_HOLDER || null // self-test only
+  if (process.platform === 'win32') return null
+  for (let pid = start, i = 0; pid > 1 && i < 40; i++) {
+    const m = ps(pid).trim().match(/^(\d+)\s+(.+)$/)
+    if (!m) return null
+    if (/(^|\/)claude$/.test(m[2].trim())) return pid
+    pid = +m[1]
+  }
+  return null
+}
+export const pidAlive = (pid) => { if (!pid) return null; try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+const lockInfo = (f) => { try { const t = fs.readFileSync(f, 'utf8'); try { return JSON.parse(t) } catch { return { since: t.trim() } } } catch { return null } }
+// Takes a lock file atomically. Returns null when taken, else the holder that keeps it. A holder whose process has
+// exited is replaced — and, with sameSession (the run lock), one held by this same Claude Code session: a workflow is
+// one run at a time per project, so such a lock was left by an earlier run in this session that ended without releasing.
+// Replacing is serialized by a second, short-lived lock (mkdir is atomic), and only the lock that was judged dead is
+// removed — so two claimers can never both take it.
+function takeLock(f, info, sameSession = false) {
+  fs.mkdirSync(path.dirname(f), { recursive: true })
+  const guard = `${f}.takeover`
+  for (let i = 0; i < 200; i++) {
+    try { fs.writeFileSync(f, JSON.stringify(info), { flag: 'wx' }); return null } catch { /* held */ }
+    const raw = (() => { try { return fs.readFileSync(f, 'utf8') } catch { return null } })()
+    if (raw === null) continue // released meanwhile
+    const h = lockInfo(f) || {}
+    const exited = h.pid && pidAlive(h.pid) === false, mine = sameSession && h.pid && h.pid === info.pid
+    if (!exited && !mine) return h
+    try { fs.mkdirSync(guard) } catch {
+      try { if (Date.now() - fs.statSync(guard).mtimeMs > 10000) fs.rmSync(guard, { recursive: true, force: true }) } catch { /* gone */ }
+      sleepMs(25); continue
+    }
+    try {
+      if ((() => { try { return fs.readFileSync(f, 'utf8') } catch { return null } })() === raw) {
+        fs.rmSync(f, { force: true })
+        info.tookOverFrom = `${h.project || 'a run'} (Claude Code process ${h.pid}, ${mine ? 'this session — an earlier run in it ended without releasing' : 'exited'})`
+      }
+    } finally { fs.rmSync(guard, { recursive: true, force: true }) }
+  }
+  return lockInfo(f) || {}
+}
+const holderText = (h) => `${h.project || 'a run'} since ${h.since || '?'}${h.pid ? ` — its Claude Code process ${h.pid} is still running` : ' — no process recorded, so it cannot be checked'}`
+
+// The test devices (simulators, emulators) are shared by every project on this Mac (and with app-factory), so they are locked machine-wide.
+const deviceLock = () => path.join(process.env.APP_FACTORY_HOME || path.join(os.homedir(), '.app-factory'), 'devices.lock')
+function devices([sub, project]) {
+  const f = deviceLock()
+  const holder = () => lockInfo(f)
+  if (sub === 'status') { const h = holder(); return h ? `in use by ${holderText(h)}${h.pid && pidAlive(h.pid) === false ? ' (exited: the next claim takes it over)' : ''}` : 'free' }
+  if (!['claim', 'release'].includes(sub) || !project) throw new Error('devices claim <project> | devices release <project> | devices status')
+  const me = path.resolve(project)
+  if (sub === 'claim') {
+    const info = { project: me, since: now(), pid: claudePid() }
+    const h = takeLock(f, info)
+    if (!h) return `devices claimed for ${me}${info.tookOverFrom ? ` — taken over from ${info.tookOverFrom}` : ''}`
+    if (h.project === me) return `devices already held by ${me}`
+    throw new Error(`the shared test devices are in use by ${holderText(h)} — wait for that run to finish (or stop it with its stop command)`)
+  }
+  const h = holder()
+  if (h && h.project !== me) throw new Error(`devices are held by ${h.project}, not ${me} — not released`)
+  fs.rmSync(f, { force: true })
+  return `devices released by ${me}`
+}
+
+// git without a shell — the same on macOS, Linux and Windows (cmd.exe would keep quotes literally)
+const git = (root, ...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 256e6 }).split('\n').map((l) => l.replace(/\r$/, '')).filter(Boolean)
+const gitQuiet = (root, ...args) => { try { return git(root, ...args) } catch { return [] } }
+const MAC = process.platform === 'darwin'
+const run1 = (cmd, args, opts = {}) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], ...opts }) } catch { return '' } }
+// Android SDK tools: emulator and adb are .exe on Windows (found without the extension), avdmanager is a .bat
+const sdkTool = (sdk, t) => path.join(sdk, ...{ adb: ['platform-tools', 'adb'], emulator: ['emulator', 'emulator'], avdmanager: ['cmdline-tools', 'latest', 'bin', process.platform === 'win32' ? 'avdmanager.bat' : 'avdmanager'] }[t])
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+// Disk usage in KB, without du (Windows has none)
+const sizeKb = (p) => { let t = 0; const go = (q) => { let st; try { st = fs.lstatSync(q) } catch { return } if (st.isDirectory()) { for (const e of fs.readdirSync(q)) go(path.join(q, e)) } else t += st.size }; go(p); return Math.round(t / 1024) }
+// Glob → match, for the patterns the pipeline uses (**, *, ?, literal paths); path.matchesGlob needs a newer Node
+export const globMatch = (f, g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?/g, '\u0000').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\u0000/g, '(?:.*/)?' ).replace(/\(\?:\.\*\/\)\?$/, '.*')}$`).test(f)
+
+// Stops the plugin's own devices — booted app-factory-* simulators and running af-* emulators — to free memory.
+// Deletes nothing; never touches another simulator or emulator. Returns what it stopped.
+function stopDevices(sdk) {
+  const out = []
+  if (process.env.APP_FACTORY_NO_DEVICES === '1') return out // self-test: never touch this Mac's devices
+  if (MAC) { // iOS simulators exist only on macOS
+    const booted = JSON.parse(run1('xcrun', ['simctl', 'list', '--json', 'devices', 'booted']) || '{"devices":{}}').devices
+    for (const d of Object.values(booted).flat().filter((d) => d.name.startsWith('app-factory-'))) { run1('xcrun', ['simctl', 'shutdown', d.udid]); out.push(`simulator ${d.name} shut down`) }
+  }
+  if (sdk && fs.existsSync(sdk)) {
+    const adb = sdkTool(sdk, 'adb')
+    const mine = run1(adb, ['devices']).split('\n').map((l) => l.split('\t')[0].trim()).filter((x) => /^emulator-\d+$/.test(x))
+      .map((x) => [x, run1(adb, ['-s', x, 'emu', 'avd', 'name']).split(/\r?\n/)[0].trim()]).filter(([, n]) => n.startsWith('af-'))
+    for (const [x, n] of mine) { run1(adb, ['-s', x, 'emu', 'kill']); out.push(`emulator ${n} stopped`) }
+    for (let i = 0; i < 30 && mine.some(([x]) => run1(adb, ['devices']).includes(x)); i++) sleepMs(1000) // wait until they have exited
+  }
+  return out
+}
+
+// The user stopped the run in the middle. Claude Code stops the workflow itself (TaskStop, or /workflows → x) and
+// signals its agents' processes; this frees what the run held so nothing waits on a dead run — the device lock, the
+// run lock, the plugin's devices (shut down, not deleted) — and keeps everything a relaunch needs.
+function stopRun(a) {
+  const project = path.resolve(a[0] || '.')
+  const opt = (f) => { const i = a.indexOf(f); return i >= 0 ? a[i + 1] : null }
+  load() // fails early when the project has no run
+  const f = deviceLock(), h = lockInfo(f)
+  const heldDevices = Boolean(h && h.project && path.resolve(h.project) === project)
+  const lines = []
+  // stopping devices can take minutes: done outside the write lock, which other writers take over after 30 s
+  if (heldDevices) { lines.push(...stopDevices(opt('--sdk') || findTools().androidSdk)); fs.rmSync(f, { force: true }); lines.push('device lock released') }
+  else lines.push(h ? `devices left alone — they are held by ${h.project}` : 'devices were not held by this run')
+  locked(() => {
+    const s = load(), last = (s.timing || []).at(-1)
+    if (last && !['end', 'stop'].includes(last.event)) { s.timing.push({ event: 'stop', at: now(), note: 'by the user' }); lines.push('timing: stopped') }
+    s.stopped = { at: now(), run: opt('--run') || null, heldDevices }
+    save(s)
+  })
+  fs.rmSync(lock(), { force: true }); lines.push('run lock released')
+  return `stopped ${project}\n${lines.map((l) => `- ${l}`).join('\n')}\nKept for a relaunch: the code and its git history, .pipeline state, test worktrees and branches, screenshots, the devices themselves.`
+}
+
+// Undoes stopRun before the workflow is relaunched: takes the run lock and (if the run had them) the devices again.
+function resumeRun(a) {
+  const project = path.resolve(a[0] || '.')
+  const s = load()
+  if (!s.stopped) throw new Error('this run was not stopped with `stop` — nothing to resume')
+  const holder = takeLock(lock(), { since: now(), pid: claudePid() }, true)
+  if (holder) throw new Error(`another run holds ${lock()} — ${holderText(holder)}; it is not stopped`)
+  if (s.stopped.heldDevices) { try { devices(['claim', project]) } catch (e) { fs.rmSync(lock(), { force: true }); throw e } }
+  const run0 = s.stopped.run, held = s.stopped.heldDevices
+  delete s.stopped
+  ;(s.timing ||= []).push({ event: 'resume', at: now(), note: 'after a stop' })
+  save(s)
+  return `resumed: run lock taken${held ? ', devices claimed' : ''}${run0 ? `; relaunch workflow run ${run0}` : ''}`
+}
+
+// End-of-run cleanup. Deletes only what this list names; everything else stays.
+function cleanup(a) {
+  const project = path.resolve(a[0] || '.')
+  const real = fs.realpathSync(project)
+  const opt = (f) => { const i = a.indexOf(f); return i >= 0 ? a[i + 1] : null }
+  const g = (...args) => gitQuiet(project, ...args)
+  const kb = (p) => (p && fs.existsSync(p) ? sizeKb(p) : 0)
+  const gone = [], kept = []
+  const rm = (p, why) => { if (!fs.existsSync(p)) return; const k = kb(p); fs.rmSync(p, { recursive: true, force: true }); gone.push([path.relative(project, p) || p, k, why]) }
+
+  // 1. Test worktrees (<project>.worktrees/<key>) and, when the run is done, their qa-r* branches.
+  const fwd = (x) => x.replace(/\\/g, '/') // git prints forward slashes on every OS
+  for (const w of g('worktree', 'list', '--porcelain').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9)))
+    if (fwd(w).startsWith(`${fwd(real)}.worktrees/`) || fwd(w).startsWith(`${fwd(project)}.worktrees/`)) { const k = kb(w); g('worktree', 'remove', '--force', w); fs.rmSync(w, { recursive: true, force: true }); gone.push([w, k, 'test worktree']) }
+  g('worktree', 'prune')
+  rm(`${project}.worktrees`, 'test worktree folder')
+  // only this run's runner branches (qa-r<round>-<k>), never a user's qa-release or qa-regression branch
+  if (a.includes('--done'))
+    for (const b of g('branch', '--list', 'qa-r*').map((l) => l.replace(/^[*+ ]+/, '').trim()).filter((b) => /^qa-r\d+-\d+$/.test(b))) { g('branch', '-D', b); gone.push([`branch ${b}`, 0, 'test branch (merged, or its change filed as a finding)']) }
+  else kept.push('qa-r* branches — the run is not done; open findings point at them')
+  kept.push('.pipeline/screenshots and .pipeline/baseline — the evidence .pipeline/TESTCASES.md links to')
+
+  // 2. Build output and caches: the next flutter / xcodebuild / gradle command makes them again.
+  for (const d of ['build', '.dart_tool', 'coverage', 'ios/build', 'android/.gradle', 'android/app/build']) rm(path.join(project, d), 'build output or cache — recreated by the next build')
+
+  // 3. Pipeline leftovers.
+  rm(path.join(project, '.pipeline/probe-backup'), 'break-it probe copies')
+  rm(path.join(project, '.pipeline/tool-output'), 'command outputs the firewall cut (already counted in the run report)')
+
+  // 4. Untracked files: backup and temp files go; anything else is listed, not deleted.
+  for (const f of g('ls-files', '--others', '--exclude-standard'))
+    if (/(\.(bak|orig|rej|tmp|swp)|~)$/.test(f)) rm(path.join(project, f), 'backup or temp file')
+    else kept.push(`${f} — untracked and not a known leftover: check it`)
+
+  // 5. Devices: only the plugin's own (app-factory-*, af-*), only while this project holds the device lock.
+  if (a.includes('--devices')) {
+    const f = deviceLock(), h = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null
+    if (!h || path.resolve(h.project) !== project) kept.push(`devices — the device lock is ${h ? `held by ${h.project}` : 'free'}, not by this project; none deleted`)
+    else {
+      const sdk = opt('--sdk') || findTools().androidSdk, java = opt('--java') || findTools().javaHome
+      stopDevices(sdk)
+      const sims = MAC ? JSON.parse(run1('xcrun', ['simctl', 'list', 'devices', '--json']) || '{"devices":{}}').devices : {}
+      for (const d of Object.values(sims).flat().filter((d) => d.name.startsWith('app-factory-'))) {
+        const k = kb(d.dataPath && path.dirname(d.dataPath))
+        run1('xcrun', ['simctl', 'delete', d.udid])
+        const still = run1('xcrun', ['simctl', 'list', 'devices']).includes(d.udid)
+        ;(still ? kept : gone).push(still ? `simulator ${d.name} — delete failed` : [`simulator ${d.name}`, k, 'plugin test device'])
+      }
+      if (sdk && fs.existsSync(sdk)) {
+        const home = path.join(os.homedir(), '.android', 'avd')
+        for (const n of run1(sdkTool(sdk, 'emulator'), ['-list-avds']).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('af-'))) {
+          const k = kb(path.join(home, `${n}.avd`))
+          // a .bat needs a shell on Windows (Node refuses to start one without it)
+          run1(sdkTool(sdk, 'avdmanager'), ['delete', 'avd', '-n', n], { input: '\n', stdio: ['pipe', 'pipe', 'ignore'], shell: process.platform === 'win32', env: { ...process.env, ...(java ? { JAVA_HOME: java } : {}) } })
+          const still = fs.existsSync(path.join(home, `${n}.avd`))
+          ;(still ? kept : gone).push(still ? `emulator ${n} — delete failed` : [`emulator ${n}`, k, 'plugin test device'])
+        }
+      } else kept.push('Android emulators — no --sdk given or the SDK is missing; none deleted')
+    }
+  }
+
+  const total = gone.reduce((t, g) => t + g[1], 0)
+  const mb = (k) => `${(k / 1024).toFixed(k >= 1024 ? 0 : 1)} MB`
+  fs.mkdirSync(path.join(project, '.pipeline'), { recursive: true })
+  const text = `Freed ${mb(total)}.\n\n| Deleted | Size | Why |\n|---|---|---|\n${gone.map(([w, k, y]) => `| ${w} | ${mb(k)} | ${y} |`).join('\n') || '| nothing | | |'}\n\n**Kept**\n${kept.map((k) => `- ${k}`).join('\n') || '- nothing to report'}\n`
+  if (fs.existsSync(file())) locked(() => { const st = load(); (st.reports ||= {}).cleanup = { text, at: now() }; save(st) }) // → the Cleanup section of PROGRESS.md
+  return `cleanup: freed ${mb(total)} — deleted ${gone.length} item(s), ${kept.length} note(s) in the Cleanup section of PROGRESS.md`
+}
+
+// Files that hold tests: any .dart/.swift file under a folder whose name contains "test".
+const SKIP = new Set(['.git', '.pipeline', '.dart_tool', 'build', 'Pods', 'node_modules', '.gradle', 'DerivedData'])
+function walk(root, rel = '', out = []) {
+  for (const e of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
+    const r = rel ? `${rel}/${e.name}` : e.name // forward slashes on every OS, like git
+    if (e.isDirectory()) { if (!SKIP.has(e.name)) walk(root, r, out) } else out.push(r)
+  }
+  return out
+}
+// "N12 …" in a test name — a node of the app's tree; never matches N120 for N12, nor "AN12"/"N12a".
+const acIds = (text) => new Set([...text.matchAll(/(?:^|[^A-Za-z0-9_])N(\d+)(?![\dA-Za-z_])/g)].map((m) => `N${m[1]}`))
+const nodeNum = (id) => Number(String(id).replace(/\D/g, ''))
+
+function coverage(s, root) {
+  const all = s.features.map((f) => f.id)
+  const blocked = new Set(s.features.filter((f) => f.status === 'blocked').map((f) => f.id))
+  const ids = all.filter((id) => !blocked.has(id))
+  // a test counts for a node when its NAME has the node's id and it is not skipped — a comment or a skip: true test does not
+  const tests = {}
+  for (const t of scanTests(testFiles(root).map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')]))) if (!t.skip) for (const id of t.nodes) (tests[id] ||= []).push(`${t.file}:${t.line}`)
+  const rows = ids.map((id) => ({ id, t: tests[id] || [] }))
+  const bad = rows.filter((r) => !r.t.length)
+  const report = [
+    `coverage: ${rows.length - bad.length}/${rows.length} nodes covered${blocked.size ? ` (${[...blocked].filter((id) => all.includes(id)).length} blocked, not tested)` : ''} (root ${root})`,
+    ...rows.map((r) => `- ${r.id}: tests ${r.t.length}${r.t.length ? '' : ' — MISSING test'}`),
+    'Presence by name only: the final audit still checks that each test really reaches and checks its node.',
+  ].join('\n')
+  if (bad.length) throw new Error(`${report}\nNOT COVERED: ${bad.map((r) => r.id).join(', ')}`)
+  return report
+}
+
+// The nodes a change since baseRef can affect, from the tree's file map (an existing app has no app-factory commit
+// history to read): a lib/ file belongs to every branch that lists it; this plugin's test files
+// (<branch>_flow_test.dart, <branch>_responsive_test.dart, with _ for -) to their branch. A changed file no branch
+// lists — main.dart, pubspec.yaml, a router, the theme, a test helper outside test/ — affects every node.
+// Prints the nodes and the --name regex for flutter test.
+const testBranch = (f) => ((f.match(/(?:^|\/)([a-z0-9_]+?)_(?:flow|responsive)_test\.dart$/) || [])[1] || '').replace(/_/g, '-')
+function affected(s, a) {
+  const i = a.indexOf('--root'), root = i >= 0 ? path.resolve(a[i + 1]) : process.cwd()
+  const base = a.filter((x, j) => i < 0 || (j !== i && j !== i + 1))[0]
+  if (!base) throw new Error('affected <baseRef> [--root <dir>]')
+  const changed = [...new Set([...git(root, 'diff', '--name-only', '--relative', base), ...git(root, 'ls-files', '--others', '--exclude-standard')])]
+    .filter((f) => /^(lib|integration_test|test|assets|pubspec\.yaml|ios|android)/.test(f))
+  const groups = s.groups || {}, gf = s.groupFiles || {}, everywhere = new Set(s.sharedFiles || []), ids = new Set(), shared = []
+  for (const f of changed) {
+    const names = everywhere.has(f) ? [] : [...Object.keys(gf).filter((g) => gf[g].includes(f)), ...(groups[testBranch(f)] ? [testBranch(f)] : [])]
+    if (!names.length) shared.push(f)
+    for (const g of names) for (const id of groups[g] || []) ids.add(id)
+  }
+  if (shared.some((f) => !f.startsWith('test/'))) for (const f of s.features) ids.add(f.id) // a shared app file can affect anything
+  const live = [...ids].filter((id) => s.features.find((f) => f.id === id)?.status !== 'blocked').sort((x, y) => nodeNum(x) - nodeNum(y))
+  return JSON.stringify({ changed: changed.length, shared, nodes: live, name: live.length ? `\\b(${live.join('|')})\\b` : null })
+}
+
+// ── The app's tree ────────────────────────────────────────────────────────────────────────────────────────────
+// The map agent writes tree.json from the code (routes, pushes, dialogs, sheets, tabs, drawers); `tree` checks it and
+// registers it: every node a feature (failing until its tests pass), every branch a group with the lib/ files it uses.
+const KINDS = ['screen', 'tab', 'dialog', 'sheet', 'drawer', 'state']
+export function checkTree(t, exists = () => true) {
+  const bad = [], nodes = Array.isArray(t && t.nodes) ? t.nodes : [], branches = Array.isArray(t && t.branches) ? t.branches : []
+  if (!nodes.length) bad.push('no nodes')
+  const ids = new Set()
+  for (const n of nodes) {
+    if (!/^N[1-9]\d*$/.test(n.id || '') || ids.has(n.id)) bad.push(`${n.id || '(no id)'}: id must be N1, N2, … and unique`)
+    ids.add(n.id)
+    if (!n.title) bad.push(`${n.id}: no title`)
+    if (!KINDS.includes(n.kind)) bad.push(`${n.id}: kind "${n.kind}" — one of ${KINDS.join(', ')}`)
+    if (!n.how) bad.push(`${n.id}: no "how" (the action that reaches it from its parent, or "app launch")`)
+    if (!/^lib\/\S+\.dart:\d+/.test(n.widget || '')) bad.push(`${n.id}: widget must be "lib/<file>.dart:<line> <Widget>" — got "${n.widget || ''}"`)
+  }
+  for (const n of nodes) if (n.parent != null && !ids.has(n.parent)) bad.push(`${n.id}: parent ${n.parent} is not a node`)
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  for (const n of nodes) { // every node reaches the root through its parents, without a loop
+    const path0 = new Set([n.id])
+    for (let p = byId.get(n.parent); p; p = byId.get(p.parent)) { if (path0.has(p.id)) { bad.push(`${n.id}: its parents loop (${[...path0, p.id].join(' → ')})`); break } path0.add(p.id) }
+  }
+  const names = branches.map((b) => b.name)
+  for (const nm of new Set(names.filter((x, k) => names.indexOf(x) !== k))) bad.push(`branch "${nm}" appears twice — one entry per branch`)
+  if (!nodes.some((n) => n.parent == null)) bad.push('no root node (parent null: the first screen at launch)')
+  const seen = new Map()
+  for (const b of branches) {
+    if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(b.name || '')) bad.push(`branch "${b.name}": lowercase words joined by hyphens`)
+    for (const id of b.nodes || []) { if (!ids.has(id)) bad.push(`branch ${b.name}: ${id} is not a node`); if (seen.has(id)) bad.push(`${id} is in branches ${seen.get(id)} and ${b.name} — one branch per node`); seen.set(id, b.name) }
+    for (const f of b.files || []) if (!/^lib\/.+\.dart$/.test(f) || !exists(f)) bad.push(`branch ${b.name}: file ${f} — not a lib/*.dart file of this project`)
+  }
+  for (const id of ids) if (!seen.has(id)) bad.push(`${id} is in no branch`)
+  for (const f of t && t.shared || []) if (!exists(f)) bad.push(`shared file ${f} does not exist`)
+  return bad
+}
+function treeCmd(s, [f]) {
+  if (!f) throw new Error('tree <tree.json>')
+  const t = JSON.parse(fs.readFileSync(f, 'utf8')), root = path.dirname(dir())
+  const bad = checkTree(t, (p) => fs.existsSync(path.join(root, p)))
+  const prev = s.tree?.nodes || {}
+  for (const n of t.nodes) if (prev[n.id]?.addedOnDevice && prev[n.id].title !== n.title) bad.push(`${n.id} is the id of "${prev[n.id].title}", found on the device — give this node an unused id (N${Math.max(s.tree.maxId || 0, ...Object.keys(prev).map(nodeNum)) + 1} or higher)`)
+  if (bad.length) throw new Error(`TREE (${bad.length} problem(s)) — fix tree.json and run it again:\n${bad.join('\n')}`)
+  const nodes = Object.fromEntries(t.nodes.map((n) => [n.id, { ...n, ...(prev[n.id]?.seen ? { seen: prev[n.id].seen } : {}) }]))
+  // nodes found on the device stay while the screen they were found under is still in the app
+  for (let more = true; more;) { more = false; for (const n of Object.values(prev)) if (n.addedOnDevice && !nodes[n.id] && nodes[n.parent]) { nodes[n.id] = n; more = true } }
+  s.tree = { app: t.app || path.basename(root), nodes, maxId: Math.max(s.tree?.maxId || 0, ...Object.keys(prev).map(nodeNum), ...Object.keys(nodes).map(nodeNum)) }
+  for (const n of t.nodes) {
+    const old = s.features.find((x) => x.id === n.id)
+    if (old) old.title = n.title; else s.features.push({ id: n.id, title: n.title, status: 'failing' })
+    if (n.needs && n.needs.length && !old) Object.assign(s.features.at(-1), { status: 'blocked', blocked: n.needs.join('; ') })
+  }
+  const dropped = s.features.filter((x) => /^N\d+$/.test(x.id) && !nodes[x.id]).map((x) => x.id)
+  s.features = s.features.filter((x) => !dropped.includes(x.id)) // a node the app no longer has (a re-run on the same project): no test is owed for it
+  s.groups = Object.fromEntries(t.branches.map((b) => [b.name, [...b.nodes]]))
+  for (const n of Object.values(nodes)) if (n.addedOnDevice) { const g = Object.keys(s.groups).find((k) => s.groups[k].includes(n.parent)); if (g && !s.groups[g].includes(n.id)) s.groups[g].push(n.id) }
+  // a branch owns the files its screens import, directly or indirectly, as well as those tree.json lists
+  const app = ((fs.existsSync(path.join(root, 'pubspec.yaml')) ? fs.readFileSync(path.join(root, 'pubspec.yaml'), 'utf8') : '').match(/^name:\s*([\w-]+)/m) || [])[1]
+  s.groupFiles = Object.fromEntries(t.branches.map((b) => [b.name, importClosure(root, [...(b.files || []), ...b.nodes.map((id) => String(nodes[id]?.widget || '').split(':')[0]).filter((f) => f.startsWith('lib/'))], app)]))
+  s.sharedFiles = t.shared || []
+  save(s)
+  const blocked = t.nodes.filter((n) => n.needs && n.needs.length)
+  return `tree: ${t.nodes.length} nodes in ${t.branches.length} branches, ${s.sharedFiles.length} shared file(s)${dropped.length ? `; no longer in the app: ${dropped.join(', ')}` : ''}${blocked.length ? `; blocked (never tested): ${blocked.map((n) => `${n.id} needs ${n.needs.join(', ')}`).join('; ')}` : ''} — .pipeline/TREE.md`
+}
+// lib/ files reachable from seeds through import / export / part — relative paths and package:<this app>/… only.
+export function importClosure(root, seeds, app) {
+  const out = new Set(), todo = [...seeds]
+  while (todo.length) {
+    const f = todo.pop()
+    if (out.has(f) || !f.startsWith('lib/') || !fs.existsSync(path.join(root, f))) continue
+    out.add(f)
+    for (const m of fs.readFileSync(path.join(root, f), 'utf8').matchAll(/^\s*(?:import|export|part)\s+['"]([^'"]+)['"]/gm)) {
+      const u = m[1]
+      if (app && u.startsWith(`package:${app}/`)) todo.push(`lib/${u.slice(app.length + 9)}`)
+      else if (!/^[a-z]+:/.test(u)) todo.push(path.posix.normalize(path.posix.join(path.posix.dirname(f), u)))
+    }
+  }
+  return [...out].sort()
+}
+function nodeCmd(s, [sub, ...a]) {
+  if (!s.tree) throw new Error('no tree yet — run: tree <tree.json>')
+  if (sub === 'add') {
+    const k = a.indexOf('--'), [parent, kind, ...title] = k >= 0 ? a.slice(0, k) : a, how = k >= 0 ? a.slice(k + 1).join(' ') : ''
+    if (!s.tree.nodes[parent] || !KINDS.includes(kind) || !title.length || !how) throw new Error(`node add <parentId> <${KINDS.join('|')}> <title...> -- <how it is reached...>`)
+    const id = `N${(s.tree.maxId = Math.max(s.tree.maxId || 0, ...Object.keys(s.tree.nodes).map(nodeNum)) + 1)}` // never an id used before
+    const branch = Object.keys(s.groups).find((g) => s.groups[g].includes(parent))
+    s.tree.nodes[id] = { id, title: title.join(' '), kind, parent, how, widget: '(found on the device)', addedOnDevice: true }
+    s.features.push({ id, title: title.join(' '), status: 'failing' })
+    s.groups[branch].push(id)
+    save(s)
+    return `${id} added under ${parent} in branch ${branch}`
+  }
+  if (sub === 'seen' || sub === 'missed') {
+    const [id, ...rest] = a
+    if (!s.tree.nodes[id] || !rest.length) throw new Error('node seen <Nn> <screenshot path> | node missed <Nn> <what was tried...>')
+    s.tree.nodes[id][sub === 'seen' ? 'seen' : 'missed'] = { at: now(), [sub === 'seen' ? 'shot' : 'why']: rest.join(' ') }
+    if (sub === 'seen') delete s.tree.nodes[id].missed
+    save(s)
+    return `${id} ${sub}`
+  }
+  throw new Error('node add | node seen | node missed')
+}
+// The tree as a document: one line per node, indented under its parent, with how to reach it, where it is built, and
+// what the run found — rewritten on every write, like PROGRESS.md.
+export function treeMd(s) {
+  const nodes = s.tree.nodes, kids = {}
+  for (const n of Object.values(nodes)) (kids[n.parent ?? 'root'] ||= []).push(n)
+  const feat = (id) => s.features.find((f) => f.id === id) || {}
+  const open = (id) => s.findings.filter((f) => f.feature === id && f.status === 'open').length
+  const branchOf = (id) => Object.keys(s.groups || {}).find((g) => s.groups[g].includes(id))
+  const mark = (id) => ({ passing: '✅', blocked: '🚫' }[feat(id).status] || '❌')
+  const lines = []
+  const walk1 = (n, depth) => {
+    const seen = n.seen ? `seen (${n.seen.shot})` : n.missed ? `NOT REACHED: ${n.missed.why}` : 'not visited yet'
+    lines.push(`${'  '.repeat(depth)}- ${mark(n.id)} **${n.id} ${n.title}** (${n.kind}) — ${n.parent == null ? 'app launch' : n.how} · ${n.widget} · [${branchOf(n.id)}] · ${seen}${open(n.id) ? ` · ${open(n.id)} open finding(s)` : ''}${feat(n.id).blocked ? ` · BLOCKED: ${feat(n.id).blocked}` : ''}`)
+    for (const c of (kids[n.id] || []).sort((x, y) => nodeNum(x.id) - nodeNum(y.id))) walk1(c, depth + 1)
+  }
+  for (const r of (kids.root || []).sort((x, y) => nodeNum(x.id) - nodeNum(y.id))) walk1(r, 0)
+  const all = Object.values(nodes)
+  return [
+    `# App tree — ${s.tree.app}`,
+    `${all.length} nodes · ${Object.keys(s.groups || {}).length} branches · seen on a device ${all.filter((n) => n.seen).length}/${all.length} · passing ${s.features.filter((f) => f.status === 'passing').length} · blocked ${s.features.filter((f) => f.status === 'blocked').length}. Rewritten on every pipeline step.`,
+    '✅ its tests pass and no critical or major finding is open · ❌ not yet, or a finding is open · 🚫 blocked (needs something the run does not have — never tested)',
+    '',
+    ...lines,
+    '',
+    '## Branches (the lib/ files each one uses — how a change maps to the tests to re-run)',
+    ...Object.entries(s.groups || {}).map(([g, ids]) => `- **${g}**: ${ids.join(', ')} — ${(s.groupFiles?.[g] || []).join(', ') || 'no own files'}`),
+    `- **every node** (shared): ${(s.sharedFiles || []).join(', ') || '—'}, and any lib/ file no branch lists`,
+    '',
+  ].join('\n')
+}
+
+// ── Test cases: what was created, run, found and fixed ─────────────────────────────────────────────────
+// Every test in this plugin's test folders is a test case (T1, T2, …), found from its source: `testWidgets(` / `test(`
+// with its name and line. Results come from each run's JSON report (`flutter test --file-reporter json:<file>`): every
+// test that ran, with its full name (groups included), the file and line it is defined at, and how it ended — so a
+// result is matched to its test case by file and line, never by guessing from a printed name.
+const TEST_DIRS = ['test/app_auditor_and_tester', 'integration_test/app_auditor_and_tester']
+const kindOf = (f) => (f.startsWith('integration_test/') ? 'device flow' : /\/fix_X\d+_test\.dart$/.test(f) ? 'fix reproduction (widget)' : /_responsive_test\.dart$/.test(f) ? 'size matrix (widget)' : 'widget')
+// A Dart string expression as written: one or more adjacent literals ('a' "b" r'c'), escapes resolved; $x stays as written.
+const STR = /(?:r?'(?:\\.|[^'\\\n])*'|r?"(?:\\.|[^"\\\n])*"|\s+)+/y
+const unquote = (lit) => [...lit.matchAll(/(r?)(['"])((?:\\.|(?!\2)[^\\\n])*)\2/g)].map(([, raw, , body]) => (raw ? body : body.replace(/\\(.)/g, '$1'))).join('')
+export function scanTests(files) {
+  const out = []
+  for (const [f, text] of files) {
+    const calls = [...text.matchAll(/\b(testWidgets|test)\(\s*/g)]
+    calls.forEach((m, k) => {
+      STR.lastIndex = m.index + m[0].length
+      const lit = STR.exec(text)
+      if (!lit || !/['"]/.test(lit[0])) return
+      const until = k + 1 < calls.length ? calls[k + 1].index : text.length
+      const name = unquote(lit[0])
+      out.push({ name, file: f, line: text.slice(0, m.index).split('\n').length, kind: kindOf(f), nodes: [...acIds(name)], skip: /\bskip\s*:\s*(?:true|['"])/.test(text.slice(m.index, until)) })
+    })
+  }
+  return out
+}
+const testFiles = (root) => TEST_DIRS.filter((d) => fs.existsSync(path.join(root, d))).flatMap((d) => walk(path.join(root, d)).filter((f) => f.endsWith('_test.dart')).map((f) => `${d}/${f}`))
+// a name with $x or ${…} stands for every value: the whole name must match, nothing before or after it
+const nameRx = (tmpl) => new RegExp(`^${tmpl.split(/\$\{[^}]*\}|\$[A-Za-z_]\w*/).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.+')}$`)
+function register(s, t) {
+  const tests = (s.tests ||= {})
+  const old = Object.values(tests).find((x) => x.file === t.file && x.line === t.line)
+  if (old) { Object.assign(old, t); delete old.gone; return [old, false] }
+  const id = `T${Math.max(0, ...Object.keys(tests).map(nodeNum)) + 1}`
+  return [(tests[id] = { id, ...t, created: now(), results: {} }), true]
+}
+function testcasesCmd(s, root) {
+  const files = testFiles(root).map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')])
+  const found = scanTests(files)
+  let added = 0
+  for (const t of found) if (register(s, t)[1]) added++
+  for (const x of Object.values(s.tests || {})) if (!x.fromRun && !found.some((t) => t.file === x.file && t.line === x.line)) x.gone = true
+  save(s)
+  const live = Object.values(s.tests || {}).filter((x) => !x.gone)
+  return `test cases: ${live.length} (${added} new) — ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${live.filter((x) => x.kind === k).length}`).join(', ')}${live.some((x) => x.skip) ? `; skipped in the source (device-only): ${live.filter((x) => x.skip).length}` : ''}`
+}
+// One JSON report → each test that ran: { name, file, line, status }. A test file that did not load (a compile error)
+// → { file, status: 'did not load' }; a test that started but never ended (the run was stopped) → 'not finished'.
+export function parseJsonReport(text, root) {
+  // a run in a test worktree (<project>.worktrees/<key>/…) reports that worktree's paths: the same file of the project
+  const wt = `${root.replace(/\\/g, '/')}.worktrees/`
+  const rel = (u) => {
+    let p = decodeURIComponent(String(u || '').replace(/^file:\/\//, '')).replace(/\\/g, '/')
+    if (p.startsWith(wt)) p = `${root.replace(/\\/g, '/')}/${p.slice(wt.length).replace(/^[^/]+\//, '')}`
+    const r = path.relative(root, p).replace(/\\/g, '/')
+    return r.startsWith('..') ? p : r
+  }
+  const started = new Map(), suites = new Map(), out = []
+  for (const l of text.split('\n')) {
+    let e; try { e = JSON.parse(l) } catch { continue }
+    if (e.type === 'suite') suites.set(e.suite.id, rel(e.suite.path))
+    if (e.type === 'testStart') started.set(e.test.id, e.test)
+    if (e.type !== 'testDone') continue
+    const t = started.get(e.testID); started.delete(e.testID)
+    if (!t) continue
+    if (t.url == null && /^loading /.test(t.name)) { if (e.result !== 'success') out.push({ file: suites.get(t.suiteID), status: 'did not load' }); continue }
+    if (e.hidden) continue
+    const file = t.root_url ? rel(t.root_url) : rel(t.url), line = t.root_line ?? t.line
+    out.push({ name: t.name, file, line, status: e.skipped ? 'skipped' : e.result === 'success' ? 'passed' : 'failed' })
+  }
+  for (const t of started.values()) if (t.url != null || t.root_url != null) out.push({ name: t.name, file: t.root_url ? rel(t.root_url) : rel(t.url), line: t.root_line ?? t.line, status: 'not finished' })
+  return out
+}
+const ON_KEYS = ['widget', 'ios-se', 'ios-17', 'ios-pro-max', 'android']
+function resultsCmd(s, a) {
+  const o = optOf(a), report = a[0], on = o('--on'), root = path.dirname(dir())
+  if (!report || !ON_KEYS.includes(on)) throw new Error(`results <json report> --on <${ON_KEYS.join('|')}> — the file written by flutter test --file-reporter json:<file>`)
+  if (!fs.existsSync(report)) throw new Error(`no ${report} — run flutter test with --file-reporter json:${report}`)
+  const rs = parseJsonReport(fs.readFileSync(report, 'utf8'), root)
+  const set = (t, name, status) => { const k = (t.results[on] ||= { runs: {} }); k.runs[name] = status; k.at = now(); const st = Object.values(k.runs); k.status = st.includes('failed') || st.includes('did not load') ? 'failed' : st.includes('not finished') ? 'not finished' : st.every((x) => x === 'skipped') ? 'skipped' : 'passed' }
+  for (const r of rs) {
+    if (r.status === 'did not load') { for (const t of Object.values(s.tests || {})) if (!t.gone && t.file === r.file) set(t, '(the file did not load)', 'did not load'); continue }
+    if (!TEST_DIRS.some((d) => r.file.startsWith(`${d}/`))) continue // the app's own tests: not this plugin's test cases
+    let t = Object.values(s.tests || {}).find((x) => !x.gone && x.file === r.file && x.line === r.line)
+    // a test defined through a helper the scan cannot see: the run is the evidence that it exists
+    if (!t) t = register(s, { name: r.name, file: r.file, line: r.line, kind: kindOf(r.file), nodes: [...acIds(r.name)], skip: false, fromRun: true })[0]
+    set(t, r.name, r.status)
+  }
+  save(s)
+  const count = (x) => rs.filter((r) => r.status === x).length
+  return `${on}: ${rs.length} result(s) — passed ${count('passed')}, failed ${count('failed')}, skipped ${count('skipped')}, not finished ${count('not finished')}${count('did not load') ? `, files that did not load ${count('did not load')}` : ''}`
+}
+// Tests that passed in the before report and do not pass in the after one (same file, line and name): what a change broke.
+// Tests that failed before and still fail are not counted — another finding's proof, not a regression.
+export function regressions(before, after) {
+  const key = (r) => `${r.file}:${r.line} ${r.name}`, now0 = new Map(after.filter((r) => r.name).map((r) => [key(r), r.status]))
+  return before.filter((r) => r.name && r.status === 'passed' && now0.get(key(r)) !== 'passed' && now0.get(key(r)) !== 'skipped').map((r) => `${key(r)} — ${now0.get(key(r)) || 'did not run'}`)
+}
+// the test case a finding's --test names: the name it printed, as recorded from a run, else the source name or its template
+const testOf = (tests, name) => name && (tests.find((t) => Object.values(t.results || {}).some((r) => name in r.runs)) || tests.find((t) => t.name === name) || tests.find((t) => nameRx(t.name).test(name)))
+// The document the user reads: every test case with its results, and every finding with what found it, its cause, its fix
+// and the proof — rendered from the records, so nothing in it is written by hand.
+export function testcasesMd(s) {
+  const tests = Object.values(s.tests || {}).filter((t) => !t.gone).sort((x, y) => nodeNum(x.id) - nodeNum(y.id))
+  const cell = (r) => (!r ? '—' : `${{ passed: '✅', failed: '❌', skipped: '⏭', 'not finished': '⏳' }[r.status] || '?'} ${Object.values(r.runs).filter((x) => x === 'passed').length}/${Object.keys(r.runs).length}`)
+  const st = (t) => Object.values(t.results || {}).map((r) => r.status)
+  const run = tests.filter((t) => st(t).length), failed = tests.filter((t) => st(t).includes('failed')), passed = run.filter((t) => st(t).every((x) => x === 'passed' || x === 'skipped'))
+  const fs0 = s.findings, by = (k) => fs0.filter((f) => f.severity === k).length
+  const fixed = fs0.filter((f) => f.status === 'resolved' && f.fix), pend = fs0.filter((f) => f.status === 'open' && f.pending), open = fs0.filter((f) => f.status === 'open' && !f.pending)
+  const foundBy = (f) => { const t = testOf(tests, f.test); return t ? `${t.id} \`${t.name}\` (${t.kind}, ${t.file}:${t.line})` : f.test ? `\`${f.test}\`` : 'by hand (no test) — see Observed' }
+  const node = (id) => (s.tree?.nodes?.[id] ? `${id} ${s.tree.nodes[id].title}` : id)
+  return [
+    `# Test cases — ${s.tree?.app || 'app'}`,
+    `Test cases: ${tests.length} created (size matrix ${tests.filter((t) => t.kind === 'size matrix (widget)').length} · device flow ${tests.filter((t) => t.kind === 'device flow').length} · fix reproduction ${tests.filter((t) => t.kind === 'fix reproduction (widget)').length} · other ${tests.filter((t) => t.kind === 'widget').length}) · run ${run.length} · all passing ${passed.length} · failing ${failed.length} · not run ${tests.length - run.length}`,
+    `Findings: ${fs0.length} (critical ${by('critical')} · major ${by('major')} · minor ${by('minor')}) · fixed ${fixed.length} · fixed, waiting for a device test ${pend.length} · not a defect ${fs0.filter((f) => f.noFix).length} · blocked ${fs0.filter((f) => f.status === 'blocked').length} · open ${open.length}`,
+    'Rewritten on every pipeline step from the run\'s records (test sources, the runs\' JSON reports, findings) — nothing here is typed by hand. A cell is the result and passed/runs (a test with $x in its name runs once per value).',
+    '',
+    '## Test cases',
+    `| ID | Test | File | Kind | Nodes | ${ON_KEYS.join(' | ')} | Findings |`,
+    `|---|---|---|---|---|${ON_KEYS.map(() => '---').join('|')}|---|`,
+    ...tests.map((t) => `| ${t.id} | ${t.name.replace(/\|/g, '\\|')}${t.skip ? ' (skipped: device-only)' : ''} | ${t.file}:${t.line} | ${t.kind} | ${t.nodes.join(' ') || '—'} | ${ON_KEYS.map((k) => cell(t.results[k])).join(' | ')} | ${fs0.filter((f) => testOf(tests, f.test) === t).map((f) => f.id).join(' ') || '—'} |`),
+    '',
+    '## Findings — what failed, why, how it was fixed, and the proof',
+    ...fs0.flatMap((f) => [
+      `### ${f.id} · ${f.severity} · ${node(f.feature)} · ${f.status === 'resolved' ? (f.noFix ? 'not a defect' : 'fixed') : f.status === 'blocked' ? 'blocked' : f.pending ? 'fixed — waiting for its device test' : 'open'}`,
+      `- **Found by:** ${foundBy(f)}`,
+      `- **Observed:** ${cap(f.text, 1200)}`,
+      ...(f.fix ? [`- **Cause:** ${f.fix.cause}`, `- **Fix:** ${f.fix.change}${f.fix.commit ? ` (commit ${f.fix.commit})` : ''}`, `- **Proof:** ${f.fix.test ? `\`${f.fix.test}\` failed before the fix` : `by hand — ${f.fix.evidence}`}${f.status === 'resolved' ? `; ${f.note || 'passes now'}` : f.pending ? `; waiting for \`${f.pending}\` on a device` : ''}`] : []),
+      ...(f.noFix ? [`- **Not a defect:** ${f.noFix}`] : []),
+      ...(f.status === 'blocked' ? [`- **Blocked:** ${f.note}`] : []),
+      '',
+    ]),
+  ].join('\n')
+}
+
+// ── The audit report: for a reader who does not read code ─────────────────────────────────────────────────
+// Rendered from the run's records on every write, like TREE.md and TESTCASES.md: the tree, the findings (with their kind
+// and what the user sees), the test results, the devices and scenarios the run gives, and — after the fix stage — what
+// was fixed, how, and what is still open. Nothing in it is written by an agent in prose.
+const KIND_NAMES = { layout: 'Screen layout on some phone sizes', text: 'Text at large text sizes', keyboard: 'The keyboard covers what is typed', 'tap-target': 'Buttons that overlap or are too small', crash: 'Crashes and errors', navigation: 'Getting to and back from screens', data: 'Data kept or lost', platform: 'Different on iOS and Android', permission: 'A permission the user refused', appearance: 'Dark mode', offline: 'No internet connection', hang: 'The app stops responding', test: 'The test run itself', other: 'Other' }
+const SEV_MEANING = { critical: 'the app crashes, loses the user\'s data, shows wrong data, or does not start', major: 'something the user can see or cannot do: a screen they cannot reach, content hidden, cut off or overlapping, a broken flow', minor: 'invisible to most users, a small tap target, or a suggestion' }
+export function auditReportMd(s) {
+  const nodes = s.tree ? Object.values(s.tree.nodes) : [], m = s.reportMeta || {}, ri = s.runinfo || {}
+  const node = (id) => (s.tree?.nodes?.[id] ? `${s.tree.nodes[id].title} (${id})` : id === '-' ? 'the whole app' : id)
+  const fs0 = s.findings || [], by = (k) => fs0.filter((f) => f.severity === k)
+  const fixStage = ri.stage === 'fix' // set by the fix stage's setup; an audit can also close a finding as not a defect
+  const state = (f) => (f.status === 'resolved' ? (f.noFix ? 'not a defect' : 'fixed') : f.status === 'blocked' ? 'blocked' : f.pending ? 'fixed, waiting for its device check' : 'open')
+  const evidence = (f) => { const e = (f.text.match(/Evidence:\s*([^]*?)(?:$|\s+(?:Expected|Observed|Steps):)/) || [])[1]; return (e || (f.test ? `test \`${f.test}\`` : '—')).trim().replace(/\|/g, '\\|') }
+  const tests = Object.values(s.tests || {}).filter((t) => !t.gone), ran = tests.filter((t) => Object.keys(t.results || {}).length)
+  const failing = ran.filter((t) => Object.values(t.results).some((r) => r.status === 'failed'))
+  const blocked = s.features.filter((f) => f.status === 'blocked'), seen = nodes.filter((n) => n.seen), missed = nodes.filter((n) => n.missed)
+  const deviceOnly = tests.filter((t) => t.skip)
+  const top = [...by('critical'), ...by('major')]
+  const row = (f) => `| ${f.id} | ${f.severity} | ${node(f.feature)} | ${(f.impact || cap(f.text, 160)).replace(/\|/g, '\\|')} | ${KIND_NAMES[f.kind] || f.kind || '—'} | ${evidence(f)}${fixStage ? ` | ${state(f)}` : ''} |`
+  const kinds = [...new Set(fs0.map((f) => f.kind || 'other'))]
+  return [
+    `# App audit — ${s.tree?.app || 'app'}`,
+    '',
+    `${fixStage ? 'Audit, then fixed: the problems below were found on the code at the audit, then fixed on the branch `app-auditor-and-tester` — each one\'s status, cause and fix are listed.' : 'Audit only: nothing in the app was changed. The problems below are what the app does now; fixing them is a separate, later step.'} Report generated from the run's records${s.audit ? ` — audited code: commit ${String(s.audit.commit).slice(0, 7)}, ${String(s.audit.at).slice(0, 16).replace('T', ' ')}` : ''}. Updated on every step.`,
+    '',
+    '## 1. Summary',
+    `- **What was audited:** ${nodes.length} screens, tabs, dialogs and states in ${Object.keys(s.groups || {}).length} area${Object.keys(s.groups || {}).length === 1 ? '' : 's'} of the app; opened on a device: ${seen.length} of ${nodes.length}${missed.length ? `; could not be reached: ${missed.length}` : ''}${blocked.length ? `; could not be tested: ${blocked.length}` : ''} (section 6).`,
+    `- **Devices:** ${m.devices || '—'}.`,
+    `- **Tests:** ${tests.length} automated test cases written for this audit; ${ran.length} run, ${failing.length} failing (every test case, its result on each device, and the problem it found: TESTCASES.md).`,
+    `- **Problems found:** ${fs0.length} — **${by('critical').length} critical**, **${by('major').length} major**, ${by('minor').length} minor.${fixStage ? ` After the fix stage: ${fs0.filter((f) => state(f) === 'fixed').length} fixed, ${fs0.filter((f) => state(f) === 'fixed, waiting for its device check').length} waiting for a device check, ${fs0.filter((f) => state(f) === 'open').length} open, ${fs0.filter((f) => f.status === 'blocked').length} blocked.` : ''}`,
+    '',
+    '| Severity | Count | What it means |', '|---|---|---|',
+    ...['critical', 'major', 'minor'].map((k) => `| ${k} | ${by(k).length} | ${SEV_MEANING[k]} |`),
+    '',
+    '## 2. The problems that matter (critical and major)',
+    top.length ? `| ID | Severity | Screen | What the user sees | Kind | Evidence${fixStage ? ' | Status' : ''} |` : 'None found.',
+    ...(top.length ? [`|---|---|---|---|---|---${fixStage ? '|---' : ''}|`, ...top.map(row)] : []),
+    '',
+    '## 3. By kind of problem',
+    '| Kind | Critical | Major | Minor |', '|---|---|---|---|',
+    ...kinds.map((k) => `| ${KIND_NAMES[k] || k} | ${fs0.filter((f) => (f.kind || 'other') === k && f.severity === 'critical').length} | ${fs0.filter((f) => (f.kind || 'other') === k && f.severity === 'major').length} | ${fs0.filter((f) => (f.kind || 'other') === k && f.severity === 'minor').length} |`),
+    '',
+    '## 4. Every problem, screen by screen',
+    ...nodes.flatMap((n) => { const list = fs0.filter((f) => f.feature === n.id); return list.length ? [`### ${n.title} (${n.id})`, ...list.map((f) => `- **${f.id}** · ${f.severity} · ${KIND_NAMES[f.kind] || f.kind || '—'}${fixStage ? ` · ${state(f)}` : ''} — ${(f.impact ? `${f.impact} — ` : '')}${cap(f.text, 600)}`), ''] : [] }),
+    ...(fs0.some((f) => !s.tree?.nodes?.[f.feature]) ? ['### The whole app', ...fs0.filter((f) => !s.tree?.nodes?.[f.feature]).map((f) => `- **${f.id}** · ${f.severity} · ${KIND_NAMES[f.kind] || f.kind || '—'}${fixStage ? ` · ${state(f)}` : ''} — ${(f.impact ? `${f.impact} — ` : '')}${cap(f.text, 600)}`), ''] : []),
+    '## 5. What was tested',
+    `${m.scenarios || '—'}`,
+    '',
+    `Test cases by kind: ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${tests.filter((t) => t.kind === k).length}`).join(', ')}.`,
+    '',
+    '## 6. Not tested, and why',
+    ...(ri.skipped || []).map((x) => `- ${x}`),
+    ...blocked.map((f) => `- ${node(f.id)} — needs ${String(f.blocked).replace(/^needs\s+/i, '')}; the run has no way to get it, so it is not tested.`),
+    ...(missed.length ? missed.map((n) => `- ${n.title} (${n.id}) — not reached on a device: ${n.missed.why}.`) : []),
+    ...nodes.filter((n) => !n.seen && !n.missed && s.features.find((f) => f.id === n.id)?.status !== 'blocked').map((n) => { const ts = ran.filter((t) => t.nodes.includes(n.id)); return `- ${n.title} (${n.id}) — not opened on a device by an explorer; ${ts.length ? `its tests ran: ${ts.map((t) => t.id).join(', ')}` : 'and none of its tests ran'}.` }),
+    ...(deviceOnly.length ? [`- Checked on the devices only — not in the fast size tests, which cannot start them without a real backend or native SDK: ${[...new Set(deviceOnly.flatMap((t) => t.nodes))].map(node).join(', ')}.`] : []),
+    '- Whether the app\'s own rules are right (prices, calculations, business logic) is not judged: the app has no written specification, so only what the app shows to contradict itself, crashes, lost data, broken navigation and layout problems count (rule E1).',
+    '',
+    ...(fixStage ? ['## 7. After the fix stage — how each problem was fixed',
+      ...fs0.filter((f) => f.fix || f.status !== 'open').map((f) => `- **${f.id}** (${state(f)})${f.fix ? ` — cause: ${f.fix.cause}; fix: ${f.fix.change}${f.fix.commit ? ` (commit ${f.fix.commit})` : ''}; proof: ${f.fix.test ? `the test \`${f.fix.test}\` failed before and passes now` : f.fix.evidence}` : f.noFix ? ` — ${f.noFix}` : f.status === 'blocked' ? ` — ${f.note}` : ''}`),
+      '', `Still open: ${fs0.filter((f) => state(f) === 'open').map((f) => f.id).join(', ') || 'none'}. A screen a fix changed that no longer matches its audit screenshot is a finding of kind "${KIND_NAMES.layout}" starting with R13 in the list above.`, ''] : []),
+    '## Appendix — where the evidence is',
+    '- Screenshots: `.pipeline/baseline/` (each screen at the audit, per device) and `.pipeline/screenshots/` (problems, comparisons).',
+    '- Every test case with its file, line and result per device: `.pipeline/TESTCASES.md`. The app\'s tree: `.pipeline/TREE.md`.',
+    `- Baseline at the start: ${ri.baseline || '—'}.`,
+    ...(ri.stashed ? [`- Your uncommitted changes at the start were set aside so the audit could run on the committed code, not deleted: ${ri.stashed}`] : []),
+    '',
+  ].join('\n')
+}
+
+// Facts for a by-hand stuck check: is the device up, is the app's process running, and what the screen shows now
+// (a hash — two probes with the same hash and no reaction to a tap means a frozen screen). The agent acts on these, not on a guess.
+function probe(a) {
+  const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
+  if (!dev || !['ios', 'android'].includes(platform)) throw new Error('probe <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
+  const up = deviceUp(platform, dev, sdk), alive = appAlive(platform, dev, app, sdk)
+  let screen = null
+  if (up) {
+    const tmp = path.join(os.tmpdir(), `probe-${process.pid}.png`)
+    if (platform === 'ios') run1('xcrun', ['simctl', 'io', dev, 'screenshot', tmp])
+    else { try { fs.writeFileSync(tmp, execFileSync(sdkTool(sdk, 'adb'), ['-s', dev, 'exec-out', 'screencap', '-p'], { maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'ignore'] })) } catch { /* no screenshot */ } }
+    if (fs.existsSync(tmp)) { screen = crypto.createHash('sha1').update(fs.readFileSync(tmp)).digest('hex').slice(0, 12); fs.rmSync(tmp) }
+  }
+  const state = up === false ? 'device down' : alive === false ? 'app not running' : 'up'
+  return JSON.stringify({ device: up, app: alive, screen, state, next: { 'device down': '`device-reset`, then reinstall and continue', 'app not running': 'the app crashed or was closed: a critical finding if your last action closed it (with the steps), then relaunch it and go on', up: 'compare screen with the probe before your last tap: the same hash after a tap that should change the screen, twice → `app-restart`' }[state] })
+}
+
+// What a run may add to the project: the app's own folders and this plugin's tests. Files that existed before the run's
+// baseline commit are the user's and never count; untracked files ignored by .gitignore (build/, .pipeline/) neither.
+const ALLOWED = ['lib/**', 'test/**', 'integration_test/**', 'android/**', 'ios/**', 'pubspec.yaml', 'pubspec.lock', 'dart_test.yaml',
+  'analysis_options.yaml', 'devtools_options.yaml', '.gitignore', '.metadata']
+function stray(root) {
+  const base = git(root, 'log', '--format=%H', '--grep=^app-auditor-and-tester: baseline$')[0] // newest: a later run on the same branch adds its own
+  if (!base) return 'no "app-auditor-and-tester: baseline" commit — nothing to check'
+  const added = [...new Set([...git(root, 'diff', '--name-only', '--relative', '--diff-filter=A', base), ...git(root, 'ls-files', '--others', '--exclude-standard')])]
+  const bad = added.filter((f) => !ALLOWED.some((g) => globMatch(f, g)))
+  if (bad.length) throw new Error(`STRAY FILES (${bad.length}) — not part of the app or its tests: ${bad.join(', ')}. Delete them (git rm -q <file>, or rm for an untracked one); keep notes in your reply or in a finding, scratch work outside the project.`)
+  return `no stray files (${added.length} added since the baseline, all allowed)`
+}
+
+// Splits the integration test files across n runners, largest first onto the lightest runner (size ≈ run time).
+function shard(n, root) {
+  if (!(n >= 1)) throw new Error('shard <n> [--root <dir>]')
+  // only this plugin's flow tests: the app's own integration tests have setups this run does not know
+  const dirp = path.join(root, 'integration_test', 'app_auditor_and_tester')
+  const files = fs.existsSync(dirp) ? fs.readdirSync(dirp).filter((f) => f.endsWith('_flow_test.dart')).map((f) => ({ f: `integration_test/app_auditor_and_tester/${f}`, b: fs.statSync(path.join(dirp, f)).size })) : []
+  const runners = Array.from({ length: n }, () => ({ files: [], bytes: 0 }))
+  for (const x of files.sort((p, q) => q.b - p.b)) { const r = runners.reduce((m, r) => (r.bytes < m.bytes ? r : m)); r.files.push(x.f); r.bytes += x.b }
+  return JSON.stringify(runners.map((r) => r.files))
+}
+
+// Changed files since baseRef (committed, staged, unstaged, untracked) that match none of the allowed globs.
+function scope([base, ...globs]) {
+  if (!base || !globs.length) throw new Error('scope <baseRef> <glob...>')
+  const cwd = process.cwd()
+  const changed = base.includes('..') // a branch, before merging it: its committed changes only
+    ? git(cwd, 'diff', '--name-only', '--relative', ...base.split('..'))
+    : [...new Set([...git(cwd, 'diff', '--name-only', '--relative', base), ...git(cwd, 'ls-files', '--others', '--exclude-standard')])]
+  const outside = changed.filter((f) => !globs.some((g) => globMatch(f, g)))
+  if (outside.length) throw new Error(`OUT OF SCOPE (${outside.length}): ${outside.join(', ')} — allowed: ${globs.join(' ')}. Revert these: git checkout ${base} -- <file> (or delete a new file).`)
+  return `in scope: ${changed.length} changed file(s), all within ${globs.join(' ')}`
+}
+
+// Parallel builders and testers write at the same moment: every command runs under this lock so no entry is lost
+// and finding ids stay unique. A lock older than 30 s belongs to a dead process and is taken over.
+function locked(fn) {
+  if (!fs.existsSync(dir())) return fn()
+  const wl = path.join(dir(), 'WRITE.lock')
+  for (let i = 0; ; i++) {
+    try {
+      fs.mkdirSync(wl)
+      break
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(wl).mtimeMs > 30000) fs.rmSync(wl, { recursive: true, force: true })
+      } catch {}
+      if (i > 1200) throw new Error(`could not get ${wl} in 60 s`)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    fs.rmSync(wl, { recursive: true, force: true })
+  }
+}
+
+// ── A stuck device test: detect it, then restart the app, then the device ──────────────────────────────────
+// v4: 12 device test commands ran into the 10-minute Bash limit; some were long and some were hung, and with
+// -r failures-only nothing in the log showed which. With -r expanded every test start and result is a line.
+const STALL_MIN = 10 // ponytail: longer than any single flow test seen in v4 (Android files of 1–3 tests: ~6 min each); raise per app if needed
+const DONE = /All tests passed!|All tests skipped\.?|Some tests failed\.|No tests ran|No tests were found|^exit=\d+/m
+const optOf = (a) => (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : null }
+function appAlive(platform, dev, app, sdk) {
+  if (!app || !dev) return null
+  if (platform === 'ios') return MAC ? run1('xcrun', ['simctl', 'spawn', dev, 'launchctl', 'list']).includes(`UIKitApplication:${app}`) : null
+  return sdk ? run1(sdkTool(sdk, 'adb'), ['-s', dev, 'shell', 'pidof', app]).trim().length > 0 : null
+}
+function deviceUp(platform, dev, sdk) {
+  if (!dev) return null
+  if (platform === 'ios') return MAC ? run1('xcrun', ['simctl', 'list', 'devices', 'booted']).includes(dev) : null
+  return sdk ? run1(sdkTool(sdk, 'adb'), ['-s', dev, 'get-state']).trim() === 'device' : null
+}
+export function staleOf(logText, idleMin, alive, up, minutes = STALL_MIN) {
+  const lines = logText.split('\n').map((l) => l.replace(/\r$/, '')).filter(Boolean)
+  const tests = lines.filter((l) => /^\d+:\d\d \+\d+/.test(l)), loading = lines.filter((l) => /loading .*_test\.dart/.test(l))
+  const at = { test: (tests.at(-1) || '').replace(/^\d+:\d\d \+\d+(?: ~\d+)?(?: -\d+)?: /, ''), file: ((loading.at(-1) || '').match(/(\S+_test\.dart)/) || [])[1] || null }
+  if (DONE.test(logText)) return { state: 'finished', ...at, last: lines.at(-1) || '' }
+  const started = tests.length > 0 // the build is over and a test is running
+  let why = null
+  if (up === false) why = 'the device is not running'
+  else if (started && alive === false && idleMin >= 2) why = 'the app is not running while a test is'
+  else if (idleMin >= minutes) why = `no new line for ${Math.round(idleMin)} min`
+  return { state: why ? 'stalled' : 'running', why, idleMinutes: Math.round(idleMin * 10) / 10, ...at, last: lines.at(-1) || '' }
+}
+function stale(a) {
+  const o = optOf(a), log = a[0]
+  if (!log) throw new Error('stale <log> [--minutes N] [--device <id> --platform ios|android --app <id> --sdk <dir>]')
+  const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '', idle = fs.existsSync(log) ? (Date.now() - fs.statSync(log).mtimeMs) / 60000 : 0
+  const platform = o('--platform') || 'ios', sdk = o('--sdk') || findTools().androidSdk
+  const res = staleOf(text, idle, appAlive(platform, o('--device'), o('--app'), sdk), deviceUp(platform, o('--device'), sdk), +(o('--minutes') || STALL_MIN))
+  if (res.state === 'stalled') res.next = 'stop this run: `app-restart`, then re-run only the file it was on, once; stalled again → `device-reset`, re-run once; stalled a third time → a major finding "hang" with this log, and go on with the next files'
+  return JSON.stringify(res)
+}
+// The processes driving a device: the flutter tool (it runs as dart, or flutter on Windows) whose arguments name the device
+// — a stuck `flutter test … -d <device>`; with wide (device-reset only) also xcodebuild, xctest and mobilecli for it, which
+// hold its memory. Matched by the program that runs, not by a word anywhere in the command line, and never this command
+// itself or the shells and agent that called it (their command line names the device too).
+export function devicePids(rows, dev, wide, skip) {
+  const id = new RegExp(`(^|[^\\w-])${dev.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\w-])`)
+  const prog = wide ? /^(dart|flutter|xcodebuild|xctest)(\.exe)?$/i : /^(dart|flutter)(\.exe)?$/i
+  return rows.filter((r) => !skip.has(r.pid) && id.test(r.cmd) && (prog.test(path.basename(r.exe.replace(/\\/g, '/'))) || (wide && /\bmobilecli\b/.test(r.cmd)))).map((r) => r.pid)
+}
+function processRows() {
+  if (process.platform === 'win32') return run1('powershell', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)|$($_.CommandLine)" }']).split('\n').map((l) => l.trim().split('|')).filter((x) => x.length >= 4).map(([pid, ppid, exe, ...c]) => ({ pid: +pid, ppid: +ppid, exe, cmd: c.join('|') }))
+  const col = (o) => new Map(run1('ps', ['-ax', '-o', `pid=,${o}=`]).split('\n').map((l) => l.match(/^\s*(\d+)\s+(.*)$/)).filter(Boolean).map((m) => [+m[1], m[2]]))
+  const exe = col('comm'), cmd = col('command'), ppid = col('ppid')
+  return [...cmd].map(([pid, c]) => ({ pid, ppid: +(ppid.get(pid) || 0), exe: exe.get(pid) || '', cmd: c }))
+}
+function killFlutterFor(dev, wide = false) {
+  const rows = processRows(), parent = new Map(rows.map((r) => [r.pid, r.ppid])), skip = new Set()
+  for (let p = process.pid, i = 0; p > 1 && i < 64; p = parent.get(p) || 0, i++) skip.add(p) // this command and everything above it
+  const pids = devicePids(rows, dev, wide, skip)
+  for (const p of pids) { try { process.kill(p) } catch { /* already gone */ } }
+  return pids
+}
+// Lock files that make the next command wait or fail, removed instead of waited for. git: index.lock in the repository and in
+// each worktree ("index.lock': File exists") — when no git process runs, or the lock is over 60 s old; a worktree whose
+// folder is gone is pruned. flutter: bin/cache/lockfile is a POSIX flock (flutter_tools/lib/src/cache.dart lock()): while
+// another flutter command holds it, the next one prints "Waiting for another flutter command to release the startup lock..."
+// and loops — removed, the next flutter command locks a new file.
+// ponytail: two flutter commands may then update the artifact cache at once; a broken cache is repaired by `flutter precache`.
+export function staleGitLocks(common, gitRunning, nowMs = Date.now()) {
+  const locks = [path.join(common, 'index.lock')]
+  const wt = path.join(common, 'worktrees')
+  if (fs.existsSync(wt)) for (const d of fs.readdirSync(wt)) locks.push(path.join(wt, d, 'index.lock'))
+  return locks.filter((f) => fs.existsSync(f) && (!gitRunning || nowMs - fs.statSync(f).mtimeMs > 60000))
+}
+function unblock(a) {
+  const o = optOf(a), root = path.resolve(o('--root') || '.'), fl = o('--flutter')
+  const rows = processRows(), parent = new Map(rows.map((r) => [r.pid, r.ppid])), skip = new Set()
+  for (let p = process.pid, i = 0; p > 1 && i < 64; p = parent.get(p) || 0, i++) skip.add(p)
+  const gitRunning = rows.some((r) => !skip.has(r.pid) && /^git(\.exe)?$/i.test(path.basename(r.exe.replace(/\\/g, '/'))))
+  const removed = []
+  const common = run1('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir']).trim()
+  if (common) {
+    for (const f of staleGitLocks(common, gitRunning)) { fs.rmSync(f, { force: true }); removed.push(f) }
+    run1('git', ['-C', root, 'worktree', 'prune'])
+  }
+  if (fl) {
+    const flutterRoot = /[\\/]bin[\\/]flutter(\.bat)?$/i.test(fl) ? path.dirname(path.dirname(fl)) : fl
+    const lf = path.join(flutterRoot, 'bin', 'cache', 'lockfile')
+    if (fs.existsSync(lf)) { fs.rmSync(lf, { force: true }); removed.push(lf) }
+  }
+  return removed.length ? `unblocked — removed: ${removed.join(', ')}` : 'nothing to unblock'
+}
+const ownIos = (udid) => { const d = Object.values(JSON.parse(run1('xcrun', ['simctl', 'list', 'devices', '--json']) || '{"devices":{}}').devices).flat().find((x) => x.udid === udid); return d && d.name.startsWith('app-factory-') ? d : null }
+const avdOf = (sdk, serial) => run1(sdkTool(sdk, 'adb'), ['-s', serial, 'emu', 'avd', 'name']).split(/\r?\n/)[0].trim()
+function appRestart(a) {
+  const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
+  if (!dev || !platform || !app) throw new Error('app-restart <udid|serial> --platform ios|android --app <id> [--sdk <dir>]')
+  const killed = killFlutterFor(dev)
+  if (platform === 'ios') { if (!MAC) throw new Error('iOS simulators exist only on macOS'); run1('xcrun', ['simctl', 'terminate', dev, app]) }
+  else run1(sdkTool(sdk, 'adb'), ['-s', dev, 'shell', 'am', 'force-stop', app])
+  return `stopped ${killed.length} flutter process(es) for ${dev}${killed.length ? ` (${killed.join(', ')})` : ''} and the app ${app} — re-run only the file the stalled run was on`
+}
+// memory the test devices can use, in MB: macOS free + inactive pages (vm_stat), Linux MemAvailable, else free physical memory
+function freeMB() {
+  if (MAC) { const v = run1('vm_stat', []), pg = +(v.match(/page size of (\d+)/) || [, 4096])[1], n = (k) => +((v.match(new RegExp(`${k}:\\s+(\\d+)`)) || [, 0])[1]); return Math.round(((n('Pages free') + n('Pages inactive')) * pg) / 1048576) }
+  if (process.platform === 'linux') { const m = fs.readFileSync('/proc/meminfo', 'utf8').match(/MemAvailable:\s+(\d+) kB/); if (m) return Math.round(+m[1] / 1024) }
+  return Math.round(os.freemem() / 1048576)
+}
+function deviceReset(a) {
+  const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
+  if (!dev || !platform) throw new Error('device-reset <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
+  const before = freeMB(), killed = killFlutterFor(dev, true)
+  const mem = () => `free memory ${before} → ${freeMB()} MB (measured)`
+  if (platform === 'ios') {
+    if (!MAC) throw new Error('iOS simulators exist only on macOS')
+    const d = ownIos(dev); if (!d) throw new Error(`${dev} is not one of the plugin's simulators (app-factory-*) — never reset a user's device`)
+    run1('xcrun', ['simctl', 'shutdown', dev]); run1('xcrun', ['simctl', 'erase', dev]); run1('xcrun', ['simctl', 'boot', dev])
+    const up = run1('xcrun', ['simctl', 'list', 'devices', 'booted']).includes(dev)
+    if (!up) throw new Error(`${d.name} did not boot again after the reset`)
+    return `reset ${d.name} (${dev}): ${killed.length} process(es) driving it stopped (flutter, xcodebuild, xctest, mobilecli), shut down, erased (its apps, data, caches and temp files removed), booted; ${mem()} — reinstall happens on the next flutter test; for mobile-mcp run npx -y mobilecli agent install --device ${dev}`
+  }
+  if (!sdk) throw new Error('no Android SDK found — pass --sdk')
+  const avd = avdOf(sdk, dev); if (!avd.startsWith('af-')) throw new Error(`${dev} (${avd || 'unknown'}) is not one of the plugin's emulators (af-*) — never reset a user's device`)
+  if (app) run1(sdkTool(sdk, 'adb'), ['-s', dev, 'shell', 'am', 'force-stop', app])
+  run1(sdkTool(sdk, 'adb'), ['-s', dev, 'emu', 'kill'])
+  for (let i = 0; i < 30 && run1(sdkTool(sdk, 'adb'), ['devices']).includes(dev); i++) sleepMs(1000)
+  // the emulator is the one process allowed to keep running (a window, like the Simulator app)
+  spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, '-wipe-data', '-no-snapshot-load', '-no-audio'], { detached: true, stdio: 'ignore' }).unref()
+  run1(sdkTool(sdk, 'adb'), ['wait-for-device'], { timeout: 180000 })
+  let serial = ''
+  for (let i = 0; i < 150 && !serial; i++) { sleepMs(2000); serial = run1(sdkTool(sdk, 'adb'), ['devices']).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd && run1(sdkTool(sdk, 'adb'), ['-s', x, 'shell', 'getprop', 'sys.boot_completed']).trim() === '1') || '' }
+  if (!serial) throw new Error(`${avd} did not boot again within 5 minutes after the reset`)
+  return `reset ${avd}: ${killed.length} process(es) driving it stopped, emulator stopped, started with its data wiped (apps, caches, temp files), booted as ${serial}; ${mem()} — use that serial from now on`
+}
+
+// ── Layout suspects (responsive skill R1, R3, R5, R7, R12) ─────────────────────────────────────────────────
+// A literal wider than the smallest phone (320 pt) or taller than its screen (568 pt) (R3); a size scaled by the screen
+// (R5); a Positioned top offset over 200 pt — an absolute layout (R3); a layout switched on orientation (R1); the
+// user's text size switched off (R7); MediaQuery.of(context).size/.padding/.viewInsets where sizeOf/paddingOf/
+// viewInsetsOf rebuild less (R12). Marked lines are skipped: `// layout-ok: <why>` on the line or the line before.
+// A suspect is not yet a defect: the responsive tests prove which ones break a screen size (skill R0).
+// ponytail: a text scan, not a Dart parser — the size-matrix widget tests catch what it cannot see
+export function layoutLint(files) {
+  const bad = []
+  for (const [f, text] of files) {
+    const lines = text.split('\n')
+    lines.forEach((l, i) => {
+      if (/layout-ok:/.test(l) || /layout-ok:/.test(lines[i - 1] || '')) return
+      const code = l.replace(/(['"])(?:\\.|(?!\1)[^\\])*\1/g, "''").replace(/\/\/.*$/, ''), at = `${f}:${i + 1}` // strings blanked first: a URL is not a comment
+      for (const m of code.matchAll(/\b(width|minWidth)\s*:\s*(\d+(?:\.\d+)?)/g)) if (+m[2] > 320) bad.push(`${at}: R3 ${m[1]}: ${m[2]} — wider than the smallest phone (320 pt): let it fill its parent (Expanded, double.infinity, constraints) or cap it with ConstrainedBox(maxWidth)`)
+      for (const m of code.matchAll(/\b(height|minHeight)\s*:\s*(\d+(?:\.\d+)?)/g)) if (+m[2] > 568) bad.push(`${at}: R3 ${m[1]}: ${m[2]} — taller than the smallest phone (568 pt): scroll, or size from the content`)
+      if (/MediaQuery\.(?:of\(context\)\.size|sizeOf\(context\))\.(?:width|height)\s*\*/.test(code) || /constraints\.max(?:Width|Height)\s*\*\s*0?\.\d/.test(code)) bad.push(`${at}: R5 a size scaled by the screen — logical points are about the same visual size on every device; a bigger screen shows more content (cap a fraction with ConstrainedBox, or choose a layout with it)`)
+      for (const m of code.matchAll(/Positioned\([^)]*\btop\s*:\s*(\d+(?:\.\d+)?)/g)) if (+m[1] > 200) bad.push(`${at}: R3 Positioned(top: ${m[1]}) — an absolute layout: lay it out in a Column, or place it from its nearest edge`)
+      if (/\bOrientationBuilder\b|\.orientation\s*==|orientationOf\(/.test(code)) bad.push(`${at}: R1 a layout chosen by orientation — choose it by the space available (LayoutBuilder or MediaQuery.sizeOf with the 600/840 breakpoints)`)
+      if (/TextScaler\.noScaling|MediaQuery\.withNoTextScaling|textScaleFactor\s*:\s*1(?:\.0+)?(?![\d.])|TextScaler\.linear\(\s*1(?:\.0+)?\s*\)|\.clamp\(\s*maxScaleFactor\s*:\s*1(?:\.0+)?(?![\d.])/.test(code)) bad.push(`${at}: R7 the user's text size is switched off — the app must stay usable at the size the user set (Android 14: up to 200%)`)
+      if (/MediaQuery\.of\(context\)\.(?:size|padding|viewInsets|viewPadding)\b/.test(code)) bad.push(`${at}: R12 MediaQuery.of(context).${code.match(/MediaQuery\.of\(context\)\.(\w+)/)[1]} — use MediaQuery.${{ size: 'sizeOf', padding: 'paddingOf', viewInsets: 'viewInsetsOf', viewPadding: 'viewPaddingOf' }[code.match(/MediaQuery\.of\(context\)\.(\w+)/)[1]]}(context): it rebuilds only when that value changes`)
+    })
+  }
+  return bad
+}
+const GENERATED = /\.(g|freezed|gr|mocks|config)\.dart$|^lib\/(generated|l10n)\//
+function layoutLintCmd(root) {
+  const files = walk(root).filter((f) => f.startsWith('lib/') && f.endsWith('.dart') && !GENERATED.test(f)).map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')])
+  const bad = layoutLint(files)
+  if (bad.length) throw new Error(`LAYOUT SUSPECTS (${bad.length}) — responsive skill R0: each is a defect only when a size-matrix test fails on it:\n${bad.join('\n')}\nA deliberate one is marked with // layout-ok: <why>.`)
+  return `layout ok — ${files.length} file(s) in lib/, no suspect`
+}
+
+function run([cmd, ...a]) {
+  if (cmd === 'stale') return stale(a)
+  if (cmd === 'probe') return probe(a)
+  if (cmd === 'app-restart') return appRestart(a)
+  if (cmd === 'device-reset') return deviceReset(a)
+  if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
+  if (cmd === 'scope') return scope(a)
+  if (cmd === 'devices') return devices(a)
+  if (cmd === 'cleanup') return cleanup(a)
+  if (cmd === 'stop') return stopRun(a)
+  if (cmd === 'resume') return resumeRun(a)
+  if (cmd === 'stray') return stray(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
+  if (cmd === 'unblock') return unblock(a)
+  if (cmd === 'shard') return shard(Number(a[0]), a[1] === '--root' ? path.resolve(a[2]) : process.cwd())
+  if (cmd === 'claim') {
+    const info = { since: now(), pid: claudePid() }
+    const h = takeLock(lock(), info, true)
+    if (h) throw new Error(`another run holds ${lock()}: ${holderText(h)} — wait for it, or stop it with /app-auditor-and-tester:stop`)
+    return info.tookOverFrom ? `claimed — taken over from ${info.tookOverFrom}` : 'claimed'
+  }
+  if (cmd === 'release') {
+    // only the run that holds it (this Claude Code session), or a lock whose holder has exited
+    const h = lockInfo(lock()), me = claudePid()
+    if (h && h.pid && me && h.pid !== me && pidAlive(h.pid)) throw new Error(`not released: ${lock()} is held by another Claude Code session (process ${h.pid}) — stop that run with /app-auditor-and-tester:stop from its own chat`)
+    fs.rmSync(lock(), { force: true })
+    return 'released'
+  }
+  // the machine: iOS (simulators, Xcode builds) only on macOS with Xcode's command-line tools
+  if (cmd === 'host') return JSON.stringify({ os: process.platform, ios: MAC && !spawnSync('xcrun', ['--version'], { stdio: 'ignore' }).error })
+  // memory the test devices can use, in MB: macOS free + inactive pages (vm_stat), Linux MemAvailable, Windows free physical memory
+  if (cmd === 'freemem') return String(freeMB())
+  // free disk space in GB where the project is (df's flags differ between systems; Windows has none)
+  if (cmd === 'freedisk') { const st = fs.statfsSync(path.resolve(a[0] || '.')); return String(Math.floor((st.bavail * st.bsize) / 1073741824)) }
+  if (cmd === 'init') {
+    fs.mkdirSync(dir(), { recursive: true })
+    if (fs.existsSync(file())) return 'already initialised'
+    save({ createdAt: now(), features: [], findings: [], handoffs: [] })
+    return 'ok'
+  }
+  const s = load()
+  if (cmd === 'tree') return treeCmd(s, a)
+  if (cmd === 'node') return nodeCmd(s, a)
+  if (cmd === 'feature') {
+    const [id, status, ...title] = a
+    if (!id || !['failing', 'passing', 'blocked'].includes(status)) throw new Error('feature <id> <failing|passing|blocked> [title...]')
+    let f = s.features.find((x) => x.id === id)
+    if (!f) s.features.push((f = { id, title: status === 'blocked' ? '' : title.join(' '), status }))
+    if (status === 'blocked') {
+      if (!title.length) throw new Error('feature <id> blocked <reason — what is missing>')
+      f.blocked = title.join(' ') // a blocked criterion is built up to the missing piece and never tested
+    } else delete f.blocked
+    f.status = status
+    save(s)
+    return `${id}=${status}`
+  }
+  if (cmd === 'finding' && a[0] === 'add') {
+    let [, feature, severity, ...text] = a
+    const take = (k) => { const i = text.indexOf(k); if (i < 0) return undefined; const v = text[i + 1]; text.splice(i, 2); return v }
+    const test = take('--test'), kind = take('--kind'), impact = take('--impact')
+    const usage = `finding add <Nn or -> <critical|major|minor> --kind <${FINDING_KINDS.join('|')}> [--impact "<what the user sees, in plain words>"] [--test "<test name>"] <text...>`
+    if (!feature || !['critical', 'major', 'minor'].includes(severity) || !text.length) throw new Error(usage)
+    if (!FINDING_KINDS.includes(kind)) throw new Error(`--kind is required: one of ${FINDING_KINDS.join(', ')} — ${usage}`)
+    // the audit report is read by someone who does not read code: a problem that matters says what the user sees
+    if (severity !== 'minor' && (!impact || impact.trim().length < 15)) throw new Error(`a ${severity} finding needs --impact "<what the user sees or cannot do, in plain words — no widget names>" — ${usage}`)
+    const id = `X${s.findings.length + 1}`
+    s.findings.push({ id, feature, severity, kind, ...(impact ? { impact } : {}), ...(test ? { test } : {}), text: text.join(' '), status: 'open', at: now() })
+    save(s)
+    return id
+  }
+  if (cmd === 'finding' && a[0] === 'reopen') {
+    const f = s.findings.find((x) => x.id === a[1])
+    if (!f || !['open', 'resolved'].includes(f.status) || a.length < 3) throw new Error('finding reopen <Xn> <what still fails: the test line, or the steps and screenshot> (a pending or resolved finding)')
+    ;(f.reopened ||= []).push({ at: now(), why: a.slice(2).join(' '), fix: f.fix })
+    Object.assign(f, { status: 'open' }); delete f.pending; delete f.fix; delete f.note
+    save(s)
+    return `${f.id} reopened — back in the fixers' inbox`
+  }
+  if (cmd === 'finding' && a[0] === 'pending') {
+    const f = s.findings.find((x) => x.id === a[1])
+    if (!f || f.status !== 'open' || a.length < 3) throw new Error('finding pending <Xn> <the device test that will prove the fix> (open findings only)')
+    if (!f.fix) throw new Error(`${f.id}: record the cause and the fix first — finding fixed ${f.id} --cause … --change … --test "<that device test>"`)
+    f.pending = a.slice(2).join(' ')
+    save(s)
+    return `${f.id} pending: the next test round runs "${f.pending}"`
+  }
+  if (cmd === 'finding' && a[0] === 'block') {
+    const f = s.findings.find((x) => x.id === a[1])
+    if (!f || a.length < 3) throw new Error('finding block <Xn> <reason: the missing key/API/account, or the platform API that does not exist>')
+    Object.assign(f, { status: 'blocked', note: a.slice(2).join(' '), resolvedAt: now() })
+    save(s)
+    return `${f.id} blocked — not blocking; listed in PROGRESS.md`
+  }
+  if (cmd === 'finding' && a[0] === 'route') {
+    const f = s.findings.find((x) => x.id === a[1])
+    if (!f || !OWNERS.includes(a[2])) throw new Error(`finding route <Xn> <${OWNERS.join('|')}>`)
+    f.owner = a[2]
+    save(s)
+    return `${f.id} → ${f.owner}`
+  }
+  if (cmd === 'coverage') {
+    const i = a.indexOf('--root')
+    const root = i >= 0 ? path.resolve(a[i + 1]) : path.dirname(dir())
+    return coverage(s, root)
+  }
+  if (cmd === 'finding' && a[0] === 'fixed') {
+    const f = s.findings.find((x) => x.id === a[1])
+    const o = optOf(a)
+    if (!f || f.status !== 'open') throw new Error('finding fixed <Xn> --cause "<file:line — what was wrong>" --change "<file:line — what changed>" --test "<test name>" (open findings only)')
+    const where = /\S+\.(dart|swift|kt|kts|xml|plist|gradle|yaml|xcconfig|pbxproj):\d+/
+    const bad = [['--cause', 'what was wrong'], ['--change', 'what changed']].filter(([k]) => !o(k) || !where.test(o(k)) || o(k).replace(where, '').trim().length < 10).map(([k, w]) => `${k} needs <file:line> and ${w}, in words`)
+    // the proof: a test that failed because of it — or, for a defect only visible on a device by hand (a screen-diff
+    // region, a senior-QA step), the evidence that shows it gone
+    if (!o('--test') === !o('--evidence')) bad.push('give exactly one proof: --test "<the test that failed because of it>" or --evidence "<the screenshot or region image and steps that show it fixed>"')
+    if (bad.length) throw new Error(`finding fixed ${f.id}: ${bad.join('; ')}`)
+    // recorded after the fixer committed, so HEAD is the fix's commit
+    f.fix = { cause: o('--cause'), change: o('--change'), ...(o('--test') ? { test: o('--test') } : { evidence: o('--evidence') }), at: now(), commit: run1('git', ['rev-parse', '--short', 'HEAD']).trim() || null } // the checkout the fixer works in (its worktree)
+    save(s)
+    return `${f.id}: cause and fix recorded — now resolve it with the test's evidence, or mark it pending a device test`
+  }
+  if (cmd === 'finding' && a[0] === 'resolve') {
+    const f = s.findings.find((x) => x.id === a[1])
+    if (!f) throw new Error(`no finding ${a[1]}`)
+    const nf = a.indexOf('--no-fix'), noFix = nf >= 0 ? a.slice(nf + 1).join(' ') : null
+    if (nf >= 0 && !noFix) throw new Error(`finding resolve ${f.id} --no-fix "<the evidence that it is not a defect: the steps on a fresh install, the result>"`)
+    if (!f.fix && !noFix) throw new Error(`${f.id} has no recorded cause and fix — first: finding fixed ${f.id} --cause "<file:line — what was wrong>" --change "<file:line — what changed>" --test "<test name>" (or resolve ${f.id} --no-fix "<evidence>")`)
+    Object.assign(f, { status: 'resolved', note: noFix ? `not a defect: ${noFix}` : a.slice(2).join(' '), resolvedAt: now(), ...(noFix ? { noFix } : {}) })
+    save(s)
+    return `${f.id} resolved`
+  }
+  if (cmd === 'runinfo') {
+    if (a[0] === 'set') { if (!a[1] || !fs.existsSync(a[1])) throw new Error('runinfo set <file.json>'); s.runinfo = { ...(s.runinfo || {}), ...JSON.parse(fs.readFileSync(a[1], 'utf8')) }; save(s); return 'runinfo saved' }
+    return JSON.stringify(s.runinfo || {})
+  }
+  if (cmd === 'audit' && a[0] === 'done') {
+    s.audit = { at: now(), commit: (run1('git', ['-C', path.dirname(dir()), 'rev-parse', 'HEAD']).trim() || null) }
+    save(s)
+    return `audit recorded at commit ${s.audit.commit}`
+  }
+  if (cmd === 'audit' && a[0] === 'check') {
+    // the fix stage starts only on the code the audit tested: same commit, nothing changed since
+    if (!s.audit) throw new Error('no audit has finished in this project — run the audit first (the workflow with no stage)')
+    const root = path.dirname(dir()), head = run1('git', ['-C', root, 'rev-parse', 'HEAD']).trim()
+    const dirty = run1('git', ['-C', root, 'status', '--porcelain', '--', '.', ':!.pipeline']).trim()
+    // a fix stage that stopped part-way continues on its own commits: the audited commit is still under them
+    const resumed = s.runinfo?.stage === 'fix' && spawnSync('git', ['-C', root, 'merge-base', '--is-ancestor', s.audit.commit, head]).status === 0
+    if (head !== s.audit.commit && !resumed) throw new Error(`the code changed since the audit (audit at ${s.audit.commit.slice(0, 7)}, now ${head.slice(0, 7)}): its findings and screenshots no longer describe this code — run the audit again`)
+    if (dirty) throw new Error(`uncommitted changes since the audit — commit or stash them first:\n${dirty}`)
+    return JSON.stringify({ ...(s.runinfo || {}), auditCommit: s.audit.commit, auditAt: s.audit.at })
+  }
+  if (cmd === 'audit-report') {
+    // a file, not arguments: the scenarios are several lines of markdown, which a shell argument mangles
+    const m = a[0] && fs.existsSync(a[0]) ? JSON.parse(fs.readFileSync(a[0], 'utf8')) : {}
+    if (!m.devices || !m.scenarios) throw new Error('audit-report <file.json> — {"devices": "<the devices used>", "scenarios": "<what was tested, markdown lines>"}')
+    s.reportMeta = { devices: m.devices, scenarios: m.scenarios, at: s.reportMeta?.at || now() }
+    save(s)
+    return `audit report: ${path.join(dir(), 'AUDIT_REPORT.md')}`
+  }
+  if (cmd === 'compare') {
+    const [b0, a0] = a
+    if (!b0 || !a0 || !fs.existsSync(b0) || !fs.existsSync(a0)) throw new Error('compare <before.json> <after.json> — two reports of the same flutter test command, before and after your change')
+    const root = process.cwd(), bad = regressions(parseJsonReport(fs.readFileSync(b0, 'utf8'), root), parseJsonReport(fs.readFileSync(a0, 'utf8'), root))
+    if (bad.length) throw new Error(`REGRESSIONS (${bad.length}) — passed before your change, not now:\n${bad.join('\n')}`)
+    return 'no regression: every test that passed before your change still passes'
+  }
+  if (cmd === 'testcases') { const i = a.indexOf('--root'); return testcasesCmd(s, i >= 0 ? path.resolve(a[i + 1]) : path.dirname(dir())) }
+  if (cmd === 'results') return resultsCmd(s, a)
+  if (cmd === 'timing') {
+    const [ev, ...rest] = a
+    const note = rest.join(' ')
+    const tl = (s.timing ||= [])
+    const last = tl[tl.length - 1]
+    if (!ev) return timingSummary(s).text
+    if (ev === 'start') {
+      if (!note) throw new Error('timing start <stage>')
+      const open = last && last.event !== 'end'
+      if (open && (last.event === 'pause' || last.event === 'stop')) tl.push({ event: 'resume', at: now(), note })
+      else if (open) {
+        const since = lastActivity(s)
+        if (since && mins(since, now()) > INTERRUPT_MIN) tl.push({ event: 'interrupted', at: now(), since, minutes: mins(since, now()), note })
+        else return `already running (${note} continues the same run)` // e.g. the contract step right after the design import
+      } else tl.push({ event: 'start', at: now(), note })
+    } else if (ev === 'pause') {
+      if (!note) throw new Error('timing pause <reason>')
+      tl.push({ event: 'pause', at: now(), note })
+    } else if (ev === 'end') {
+      tl.push({ event: 'end', at: now(), note })
+    } else if (ev === 'stop') {
+      tl.push({ event: 'stop', at: now(), note: note || 'by the user' })
+    } else throw new Error('timing start <stage> | timing pause <reason> | timing stop [note] | timing end [note] | timing')
+    save(s)
+    return timingSummary(s).text
+  }
+  if (cmd === 'log') {
+    const [ph, ...text] = a
+    if (!ph || !text.length) throw new Error('log <phase> <text...>')
+    s.log = [...(s.log || []), { phase: ph, text: text.join(' '), at: now() }].slice(-200)
+    // per-phase first/last activity, kept in full (the log above keeps only the last 200 lines)
+    const sp = ((s.spans ||= {})[ph] ||= { first: now() })
+    sp.last = now()
+    // time spent: the gap since the previous activity line belongs to that line's phase
+    if (s.lastLog && s.spans[s.lastLog.phase]) { const gap = mins(s.lastLog.at, now()); if (gap <= INTERRUPT_MIN) s.spans[s.lastLog.phase].busy = (s.spans[s.lastLog.phase].busy || 0) + gap }
+    s.lastLog = { phase: ph, at: now() }
+    save(s)
+    return 'ok'
+  }
+  if (cmd === 'report') {
+    const [k, ...text] = a
+    if (!['cleanup', 'run'].includes(k) || !text.length) throw new Error('report <cleanup|run> <text...>')
+    ;(s.reports ||= {})[k] = { text: text.join(' '), at: now() }
+    save(s)
+    return `report ${k} saved`
+  }
+  if (cmd === 'affected') return affected(s, a)
+  if (cmd === 'handoff') {
+    const [ph, ...text] = a
+    if (!ph || !text.length) throw new Error('handoff <phase> <text...>')
+    s.handoffs.push({ phase: ph, text: text.join(' '), at: now() })
+    save(s)
+    return 'ok'
+  }
+  if (cmd === 'brief') {
+    // The briefing builder: what the next agent needs, generated from state, not from chat history.
+    const open = s.findings.filter((f) => f.status === 'open')
+    const who = a.filter((x) => OWNERS.includes(x))
+    const line = (f) => `- ${f.id} [${f.severity}]${f.owner ? ` @${f.owner}` : ''} (${f.feature}) ${cap(f.text, 800)}`
+    // With a lane, the brief is that fixer's inbox: its own findings to fix, everyone else's to leave alone.
+    const isMine = (f) => who.includes(f.owner)
+    const pend = open.filter((f) => f.pending)
+    const live = open.filter((f) => !f.pending)
+    const mine = who.length ? live.filter(isMine) : live
+    const others = who.length ? live.filter((f) => !isMine(f)) : []
+    return [
+      `# Briefing${a[0] ? ` for ${a.join(' ')}` : ''}`,
+      'The app is the spec: its tree is .pipeline/TREE.md (nodes N1…, how to reach each, where it is built)',
+      '## Nodes',
+      ...s.features.map((f) => `- ${f.id} [${f.status}] ${f.title}`),
+      ...(s.groups ? ['## Branches', ...Object.entries(s.groups).map(([g, ids]) => `- ${g}: ${ids.join(', ')}`)] : []),
+      `## ${who.length ? `Your inbox (${who.join(' ')})` : 'Open findings'} (${mine.length}) — fix every one`,
+      ...mine.map(line),
+      ...(others.length ? [`## Open findings routed to other agents (${others.length}) — do NOT fix these`, ...others.map(line)] : []),
+      ...(pend.length ? [`## Fixed, awaiting a device test (${pend.length}) — do NOT fix again; a test runner resolves each when its test passes`, ...pend.map((f) => `${line(f)} — test: ${f.pending}`)] : []),
+      '## Last handoffs',
+      ...s.handoffs.slice(-3).map((h) => `- [${h.phase}] ${cap(h.text)}`),
+    ].join('\n')
+  }
+  if (cmd === 'status') {
+    const count = (xs, k, v) => xs.filter((x) => x[k] === v).length
+    return JSON.stringify({
+      features: s.features.length,
+      passing: count(s.features, 'status', 'passing'),
+      blocked: count(s.features, 'status', 'blocked'),
+      openFindings: count(s.findings, 'status', 'open'),
+      blocking: s.findings.filter((f) => f.status === 'open' && f.severity !== 'minor').length,
+      // a finding fixed but awaiting its device test still blocks; it is in no fixer's inbox
+      pendingDevice: s.findings.filter((f) => f.status === 'open' && f.pending).length,
+      handoffs: s.handoffs.length,
+    })
+  }
+  throw new Error(`unknown command: ${[cmd, ...a].join(' ')}`)
+}
+
+function selftest() {
+  process.env.PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-'))
+  assert.equal(run(['init', 'PRD.md']), 'ok')
+  assert.equal(run(['init', 'PRD.md']), 'already initialised')
+  run(['feature', 'N1', 'failing', 'bill', '100', 'totals'])
+  const id = run(['finding', 'add', 'N1', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'rounding', 'wrong'])
+  assert.equal(id, 'X1')
+  assert.match(run(['brief', 'build']), /X1 \[major\] \(N1\) rounding wrong/) // findings reach the next agent
+  run(['finding', 'fixed', 'X1', '--cause', 'lib/a.dart:3 — the rounding used floor here', '--change', 'lib/a.dart:3 — rounding changed to half-up', '--test', 'N1 total rounds half-up']); run(['finding', 'resolve', 'X1', 'fixed'])
+  assert.match(run(['brief']), /Open findings \(0\)/)
+  run(['feature', 'N1', 'passing'])
+  run(['handoff', 'audit', 'all good'])
+  assert.deepEqual(JSON.parse(run(['status'])), { features: 1, passing: 1, blocked: 0, openFindings: 0, blocking: 0, pendingDevice: 0, handoffs: 1 })
+  run(['log', 'build', 'running', 'xcodebuild', 'test'])
+  const md = fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')
+  assert.match(md, /\*\*build\*\* — running xcodebuild test/) // live activity reaches the human view
+  assert.match(md, /1\/1 passing/)
+  assert.equal(run(['claim']), 'claimed')
+  assert.match(run(['claim']), /claimed — taken over from a run \(Claude Code process \d+, this session/) // an earlier run in this session ended without releasing
+  process.env.APP_FACTORY_HOLDER = String(process.ppid) // another, live Claude Code session
+  assert.throws(() => run(['claim']), /another run holds/) // a run of another session is never overridden…
+  assert.throws(() => run(['release']), /held by another Claude Code session/) // …nor released by it
+  delete process.env.APP_FACTORY_HOLDER
+  run(['release'])
+  assert.equal(run(['claim']), 'claimed')
+  assert.throws(() => run(['feature', 'N1', 'done']), /failing\|passing/)
+  assert.throws(() => run(['finding', 'add', 'N1', 'huge', 'x']), /critical\|major\|minor/)
+  // 20 processes writing at once: none may be lost, finding ids must be unique
+  const me = process.argv[1]
+  execSync(`for i in $(seq 1 20); do node "${me}" finding add N1 major --kind layout --impact "the user sees part of the screen cut off" "parallel $i" & done; wait`, { env: process.env })
+  const ids = JSON.parse(fs.readFileSync(file(), 'utf8')).findings.map((f) => f.id)
+  assert.equal(ids.length, 21)
+  assert.equal(new Set(ids).size, 21)
+  assert.equal(JSON.parse(run(['status'])).blocking, 20)
+
+  // lanes and inboxes: each fixer sees its own lane's findings to fix and the others' marked "do NOT fix"
+  const xu = run(['finding', 'add', 'N1', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'button', 'clipped']); run(['finding', 'route', xu, 'lane1'])
+  const xl = run(['finding', 'add', 'N1', 'critical', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'total', 'wrong']); run(['finding', 'route', xl, 'lane2'])
+  const bu = run(['brief', 'test', 'lane1'])
+  assert.match(bu.split('do NOT fix')[0], new RegExp(`${xu} \\[major\\] @lane1`))
+  assert.match(bu.split('do NOT fix')[1], new RegExp(`${xl} \\[critical\\] @lane2`))
+  assert.doesNotMatch(bu.split('do NOT fix')[0], /parallel 1\b/) // unrouted: in no lane's inbox
+  assert.equal(JSON.parse(run(['status'])).blocking, 22)
+  // pending: fixed but only a device test can prove it — still blocking, out of every fixer's inbox
+  const xp = run(['finding', 'add', 'N1', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'only', 'on', 'device']); run(['finding', 'route', xp, 'lane2'])
+  const s0 = JSON.parse(run(['status']))
+  run(['finding', 'fixed', xp, '--cause', 'lib/a.dart:3 — the rounding used floor here', '--change', 'lib/a.dart:3 — rounding changed to half-up', '--test', 'checkout N1 N2'])
+  assert.match(run(['finding', 'pending', xp, 'checkout N1 N2']), /next test round runs "checkout N1 N2"/)
+  const s1 = JSON.parse(run(['status']))
+  assert.equal(s1.blocking, s0.blocking); assert.doesNotMatch(run(['brief', 'test', 'lane2']).split('do NOT fix')[0].split('awaiting a device test')[0], new RegExp(`${xp} `)); assert.equal(s1.pendingDevice, 1)
+  const bl = run(['brief', 'test', 'lane2'])
+  assert.doesNotMatch(bl.split('awaiting a device test')[0], new RegExp(`${xp} `)) // not in the inbox…
+  assert.match(bl.split('awaiting a device test')[1], new RegExp(`${xp} .* — test: checkout N1 N2`)) // …listed apart
+  run(['finding', 'resolve', xp, 'checkout N1 N2 passes on ios'])
+  assert.equal(JSON.parse(run(['status'])).pendingDevice, 0)
+  run(['finding', 'route', xl, 'lane3'])
+  assert.match(run(['brief', 'test', 'lane3']).split('do NOT fix')[0], new RegExp(`${xl} \\[critical\\] @lane3`))
+  assert.throws(() => run(['finding', 'route', xl, 'backend']), /lane1\|lane2\|lane3/)
+
+  // coverage: every node that is not blocked has a test named after it
+  run(['feature', 'N2', 'failing', 'second'])
+  run(['feature', 'N12', 'failing', 'twelfth'])
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cov-'))
+  fs.mkdirSync(path.join(root, 'test/app_auditor_and_tester'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'test/app_auditor_and_tester/calc_test.dart'), "test('N1 total', () {}); test('N120 other', () {}); // N2 in a comment does not count\ntestWidgets('N12 device-only', (t) async {}, skip: true);")
+  fs.mkdirSync(path.join(root, 'lib'))
+  fs.writeFileSync(path.join(root, 'lib/x.dart'), '// N2 mentioned outside a test folder does not count')
+  fs.mkdirSync(path.join(root, 'test/domain'), { recursive: true }); fs.writeFileSync(path.join(root, 'test/domain/own_test.dart'), "test('N2 the app\\'s own test', () {});") // not this plugin's test
+  assert.throws(() => run(['coverage', '--root', root]), /NOT COVERED: N2, N12$/m) // N120 is not N12; a comment, a skipped test, lib/ and the app's own tests do not count
+  fs.writeFileSync(path.join(root, 'test/app_auditor_and_tester/b_test.dart'), "testWidgets('N2 shows it', (t) async {});")
+  fs.mkdirSync(path.join(root, 'integration_test/app_auditor_and_tester'), { recursive: true }); fs.writeFileSync(path.join(root, 'integration_test/app_auditor_and_tester/x_flow_test.dart'), "testWidgets('x flow N12', (t) async {});")
+  assert.match(run(['coverage', '--root', root]), /3\/3 nodes covered/)
+  // a blocked criterion (key not provided) needs no test, never counts as blocking, and shows in PROGRESS.md
+  assert.throws(() => run(['feature', 'N2', 'blocked']), /blocked <reason/)
+  fs.rmSync(path.join(root, 'test/app_auditor_and_tester/b_test.dart')); fs.rmSync(path.join(root, 'integration_test'), { recursive: true })
+  assert.throws(() => run(['coverage', '--root', root]), /NOT COVERED: N2, N12/)
+  run(['feature', 'N2', 'blocked', 'needs', 'MAPS_API_KEY'])
+  run(['feature', 'N12', 'blocked', 'needs', 'store', 'product', 'ids'])
+  assert.match(run(['coverage', '--root', root]), /1\/1 nodes covered \(2 blocked, not tested\)/)
+  assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /🚫 N2 second — BLOCKED: needs MAPS_API_KEY/)
+  run(['feature', 'N12', 'failing']) // the key arrived: back to normal
+  assert.equal(JSON.parse(run(['status'])).blocked, 1)
+  fs.writeFileSync(path.join(root, 'test/app_auditor_and_tester/b_test.dart'), "testWidgets('N2 shows it', (t) async {});")
+  const xb = run(['finding', 'add', 'N1', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'tap', 'opens', 'Apple', 'viewer'])
+  const before = JSON.parse(run(['status'])).blocking
+  assert.match(run(['finding', 'block', xb, 'MKLookAroundViewController has no public API to stop it']), /not blocking/)
+  assert.equal(JSON.parse(run(['status'])).blocking, before - 1)
+  assert.throws(() => run(['finding', 'block', xb]), /finding block <Xn> <reason/)
+  run(['report', 'run', 'Run measured: 3 agents'])
+  const rmd = fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')
+  assert.match(rmd, /## Blocked findings[\s\S]*MKLookAroundViewController/)
+  assert.match(rmd, /## Run report \(measured from the agents' transcripts\)[^\n]*\nRun measured: 3 agents/)
+  assert.throws(() => run(['report', 'notes', 'x']), /report <cleanup\|run>/)
+
+  // scope: a change outside the allowed globs is reported, one inside is not
+  execSync('git init -q && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m base && mkdir -p lib/ui lib/domain && echo a > lib/ui/v.dart', { cwd: root })
+  const cwd = process.cwd()
+  process.chdir(root)
+  try {
+    assert.match(run(['scope', 'HEAD', 'lib/ui/**', 'test/**', 'lib/x.dart']), /in scope: 5 changed/)
+    fs.writeFileSync('lib/domain/rule.dart', 'x')
+    assert.throws(() => run(['scope', 'HEAD', 'lib/ui/**']), /OUT OF SCOPE \(\d\): .*lib\/domain\/rule\.dart/)
+    // a branch is checked before merging: only its committed files count
+    const g = 'git -c user.email=a@b -c user.name=t'
+    execSync(`git add -A && ${g} commit -qm base2 && git checkout -qb qa && echo b > lib/ui/v.dart && ${g} commit -qam ui && git checkout -q -`)
+    const base2 = execSync('git rev-parse HEAD', { encoding: 'utf8' }).trim()
+    assert.match(run(['scope', `${base2}..qa`, 'lib/ui/**']), /in scope: 1 changed/)
+    assert.throws(() => run(['scope', `${base2}..qa`, 'lib/domain/**']), /OUT OF SCOPE \(1\): lib\/ui\/v\.dart/)
+  } finally {
+    process.chdir(cwd)
+  }
+
+  // stray: only the allowlist may be added after the baseline; the user's earlier files never count
+  const pj = fs.mkdtempSync(path.join(os.tmpdir(), 'stray-'))
+  const gg = (c) => execSync(c, { cwd: pj, stdio: 'ignore' })
+  const put0 = (f, t = 'x') => { fs.mkdirSync(path.dirname(path.join(pj, f)), { recursive: true }); fs.writeFileSync(path.join(pj, f), t) }
+  put0('notes-from-user.md'); put0('.gitignore', '.pipeline/\nbuild/\n')
+  gg('git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm "app-auditor-and-tester: baseline"')
+  for (const f of ['lib/main.dart', 'integration_test/app_auditor_and_tester/home_flow_test.dart', 'test/app_auditor_and_tester/home_responsive_test.dart', 'build/x', '.pipeline/state.json']) put0(f)
+  assert.match(run(['stray', '--root', pj]), /no stray files \(3 added since the baseline, all allowed\)/)
+  put0('LOGIC.md'); put0('scratch/t.txt')
+  assert.throws(() => run(['stray', '--root', pj]), /STRAY FILES \(2\).*LOGIC\.md.*scratch\/t\.txt/)
+
+  // shard: largest file first, onto the lightest runner
+  const it = 'integration_test/app_auditor_and_tester'
+  put0(`${it}/a_flow_test.dart`, 'x'.repeat(900)); put0(`${it}/b_flow_test.dart`, 'x'.repeat(500)); put0(`${it}/c_flow_test.dart`, 'x'.repeat(400)); put0(`${it}/helpers.dart`, 'x'.repeat(9999)); put0('integration_test/app_own_test.dart', 'x'.repeat(5000))
+  assert.deepEqual(JSON.parse(run(['shard', '2', '--root', pj])), [[`${it}/a_flow_test.dart`, `${it}/home_flow_test.dart`], [`${it}/b_flow_test.dart`, `${it}/c_flow_test.dart`]])
+
+  // tree + affected: an existing app's tree registers nodes and branches; a changed file maps to the branches that list it
+  const pa = fs.mkdtempSync(path.join(os.tmpdir(), 'aff-'))
+  const ga = (c) => execSync(c, { cwd: pa, stdio: 'ignore' })
+  const put1 = (f, t) => { fs.mkdirSync(path.dirname(path.join(pa, f)), { recursive: true }); fs.writeFileSync(path.join(pa, f), t) }
+  const ci = (m) => ga(`git add -A && git -c user.email=t@t -c user.name=t commit -qm "${m}"`)
+  const treeDir = process.env.PIPELINE_DIR
+  process.env.PIPELINE_DIR = path.join(pa, '.pipeline')
+  ga('git init -q'); put1('.gitignore', '.pipeline/\n')
+  for (const f of ['lib/main.dart', 'lib/home.dart', 'lib/items/list.dart', 'lib/items/detail.dart', 'lib/settings/page.dart', 'lib/common/card.dart']) put1(f, 'x')
+  ci('app-auditor-and-tester: baseline')
+  run(['init'])
+  const nd = (id, title, kind, parent, how, file, extra = {}) => ({ id, title, kind, parent, how, widget: `lib/${file}.dart:3 W`, ...extra })
+  const tree = { app: 'demo', nodes: [nd('N1', 'Home', 'screen', null, 'app launch', 'home'), nd('N2', 'Items', 'tab', 'N1', 'tap the Items tab', 'items/list'),
+    nd('N3', 'Item detail', 'screen', 'N2', 'tap a row', 'items/detail'), nd('N4', 'Settings', 'tab', 'N1', 'tap the Settings tab', 'settings/page'),
+    nd('N5', 'Delete item?', 'dialog', 'N3', 'tap the trash icon', 'items/detail'), nd('N6', 'Sign in', 'screen', 'N4', 'tap Account', 'settings/page', { needs: ['a login account'] })],
+  branches: [{ name: 'home', nodes: ['N1'], files: ['lib/home.dart'] }, { name: 'items', nodes: ['N2', 'N3', 'N5'], files: ['lib/items/list.dart', 'lib/items/detail.dart', 'lib/common/card.dart'] },
+    { name: 'settings', nodes: ['N4', 'N6'], files: ['lib/settings/page.dart', 'lib/common/card.dart'] }], shared: ['lib/main.dart'] }
+  const tf = path.join(pa, '..', `tree-${process.pid}.json`)
+  fs.writeFileSync(tf, JSON.stringify({ ...tree, nodes: [...tree.nodes, nd('N3', 'dup', 'popup', 'N9', '', 'nope')], branches: [...tree.branches, { name: 'Bad Name', nodes: ['N2'], files: ['lib/missing.dart'] }] }))
+  const terr = (() => { try { run(['tree', tf]) } catch (e) { return e.message } })()
+  for (const m of [/N3: id must be N1, N2, … and unique/, /kind "popup"/, /parent N9 is not a node/, /branch "Bad Name"/, /N2 is in branches items and Bad Name/, /file lib\/missing\.dart/, /N3: no "how"/]) assert.match(terr, m)
+  fs.writeFileSync(tf, JSON.stringify(tree))
+  assert.match(run(['tree', tf]), /6 nodes in 3 branches, 1 shared file\(s\); blocked \(never tested\): N6 needs a login account/)
+  fs.rmSync(tf)
+  const treeText = () => fs.readFileSync(path.join(pa, '.pipeline/TREE.md'), 'utf8')
+  assert.match(treeText(), /^- ❌ \*\*N1 Home\*\* \(screen\) — app launch · lib\/home\.dart:3 W · \[home\] · not visited yet$/m)
+  assert.match(treeText(), /^      - ❌ \*\*N5 Delete item\?\*\* \(dialog\) — tap the trash icon/m) // N1 → N2 → N3 → N5: three levels in
+  assert.match(treeText(), /^    - 🚫 \*\*N6 Sign in\*\*.*BLOCKED: a login account$/m)
+  assert.match(run(['node', 'add', 'N3', 'sheet', 'Share', '--', 'tap', 'the', 'share', 'icon']), /N7 added under N3 in branch items/)
+  run(['node', 'seen', 'N1', '.pipeline/screenshots/N1.png']); run(['node', 'missed', 'N4', 'no', 'Settings', 'tab', 'on', 'screen'])
+  assert.match(treeText(), /N1 Home.*seen \(\.pipeline\/screenshots\/N1\.png\)/); assert.match(treeText(), /N4 Settings.*NOT REACHED: no Settings tab on screen/)
+  assert.throws(() => run(['node', 'add', 'N99', 'screen', 'X', '--', 'y']), /node add <parentId>/)
+  const head = execSync('git rev-parse HEAD', { cwd: pa, encoding: 'utf8' }).trim()
+  const aff = () => JSON.parse(run(['affected', head, '--root', pa]))
+  put1('lib/items/detail.dart', 'x2')
+  assert.deepEqual(aff().nodes, ['N2', 'N3', 'N5', 'N7']); assert.equal(aff().name, '\\b(N2|N3|N5|N7)\\b')
+  ga('git checkout -q -- .'); put1('lib/common/card.dart', 'x2') // used by two branches: both, without the blocked N6
+  assert.deepEqual(aff().nodes, ['N2', 'N3', 'N4', 'N5', 'N7'])
+  ga('git checkout -q -- .'); put1('integration_test/app_auditor_and_tester/settings_flow_test.dart', 't') // a branch's own test file
+  assert.deepEqual(aff().nodes, ['N4'])
+  fs.rmSync(path.join(pa, 'integration_test'), { recursive: true }); put1('lib/main.dart', 'x2') // a shared file: every node that is not blocked
+  assert.deepEqual(aff().nodes, ['N1', 'N2', 'N3', 'N4', 'N5', 'N7'])
+  ga('git checkout -q -- .'); put1('lib/new_helper.dart', 'x') // a file no branch lists: every node
+  assert.equal(aff().nodes.length, 6)
+  fs.rmSync(path.join(pa, 'lib/new_helper.dart'))
+  assert.equal(aff().name, null)
+  assert.deepEqual([...acIds("testWidgets('N12 fits', …); test('N120 x'); 'AN3' 'N4a' N5")], ['N12', 'N120', 'N5'])
+  process.env.PIPELINE_DIR = treeDir
+
+  // test cases + results + TESTCASES.md (in the tree project pa, whose .pipeline is still set up above)
+  process.env.PIPELINE_DIR = path.join(pa, '.pipeline')
+  assert.match(run(['testcases']), /test cases: 0 \(0 new\)/) // neither test folder exists yet
+  put1('test/app_auditor_and_tester/items_responsive_test.dart', "void main() {\n  for (final c in phoneCases) {\n    testWidgets('N3 Item detail fits ${c.name}', (t) async {});\n  }\n  testWidgets(\"N5 Delete item? fits every size\", (t) async {}, skip: true);\n  testWidgets('N2 shows the user\\'s ' 'list', (t) async {});\n}\n")
+  put1('integration_test/app_auditor_and_tester/items_flow_test.dart', "void main() { group('items', () { testWidgets(r'items flow N2 N3 N5', (t) async {}); }); }\n")
+  put1('test/app_auditor_and_tester/fits_screen.dart', '// helper, no tests')
+  assert.match(run(['testcases']), /test cases: 4 \(4 new\) — size matrix \(widget\) 3, device flow 1, fix reproduction \(widget\) 0, widget 0; skipped in the source \(device-only\): 1/)
+  const reg = JSON.parse(fs.readFileSync(file(), 'utf8')).tests
+  assert.deepEqual(Object.values(reg).map((t) => `${t.id}:${t.line}:${t.name}`), ["T1:3:N3 Item detail fits ${c.name}", 'T2:5:N5 Delete item? fits every size', "T3:6:N2 shows the user's list", 'T4:1:items flow N2 N3 N5'])
+  // a JSON report as flutter test --file-reporter json:<file> writes it (structure from a real Flutter 3.38.5 run)
+  const W = path.join(pa, 'test/app_auditor_and_tester/items_responsive_test.dart'), I = path.join(pa, 'integration_test/app_auditor_and_tester/items_flow_test.dart')
+  const ev = (o) => JSON.stringify(o)
+  const start = (id, name, line, f = W) => ev({ type: 'testStart', test: { id, name, suiteID: 0, line: 174, url: 'package:flutter_test/src/widget_tester.dart', root_line: line, root_url: `file://${f}` } })
+  const done = (id, result, skipped = false) => ev({ type: 'testDone', testID: id, result, skipped, hidden: false })
+  const jf = path.join(pa, 'w.json')
+  fs.writeFileSync(jf, [ev({ type: 'suite', suite: { id: 0, path: W } }), ev({ type: 'testStart', test: { id: 1, name: `loading ${W}`, suiteID: 0, line: null, url: null } }), ev({ type: 'testDone', testID: 1, result: 'success', hidden: true }),
+    start(2, 'N3 Item detail fits compact 320x568', 3), done(2, 'success'), start(3, 'N3 Item detail fits iPhone SE 375x667', 3), done(3, 'error'),
+    start(4, 'N5 Delete item? fits every size', 5), done(4, 'success', true), start(5, "N2 shows the user's list", 6), done(5, 'success'),
+    ev({ type: 'testStart', test: { id: 6, name: 'N9 the app\'s own test', suiteID: 0, line: 2, url: `file://${path.join(pa, 'test/own_test.dart')}` } }), done(6, 'success'), ev({ type: 'done', success: false })].join('\n'))
+  assert.match(run(['results', jf, '--on', 'widget']), /widget: 5 result\(s\) — passed 3, failed 1, skipped 1, not finished 0$/)
+  assert.throws(() => run(['results', path.join(pa, 'missing.json'), '--on', 'widget']), /no .*missing\.json — run flutter test with --file-reporter/)
+  assert.throws(() => run(['results', jf, '--on', 'iphone']), /--on <widget\|ios-se/)
+  fs.writeFileSync(jf, [ev({ type: 'suite', suite: { id: 0, path: I } }), ev({ type: 'testStart', test: { id: 9, name: 'items items flow N2 N3 N5', suiteID: 0, line: 1, url: `file://${I}` } })].join('\n')) // stopped mid-test
+  assert.match(run(['results', jf, '--on', 'ios-se']), /not finished 1/)
+  const tid = run(['finding', 'add', 'N3', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', '--test', 'N3 Item detail fits iPhone SE 375x667', 'R4 Item detail on iPhone SE: RenderFlex overflowed by 38 pixels'])
+  assert.throws(() => run(['finding', 'pending', tid, 'items flow']), /record the cause and the fix first/)
+  assert.throws(() => run(['finding', 'resolve', tid, 'passes']), /no recorded cause and fix/)
+  assert.throws(() => run(['finding', 'fixed', tid, '--cause', 'the row', '--change', 'lib/items/detail.dart:52 — title wrapped in Expanded', '--test', 'x']), /--cause needs <file:line>/)
+  run(['finding', 'fixed', tid, '--cause', 'lib/items/detail.dart:52 — a Row of a 200-pt price box and the title, no Expanded', '--change', 'lib/items/detail.dart:52 — the title wrapped in Expanded', '--test', 'N3 Item detail fits iPhone SE 375x667'])
+  run(['finding', 'resolve', tid, 'N3 Item detail fits iPhone SE 375x667: failed before the fix, passes now'])
+  const tc = () => fs.readFileSync(path.join(pa, '.pipeline/TESTCASES.md'), 'utf8')
+  assert.match(tc(), /Test cases: 4 created \(size matrix 3 · device flow 1 · fix reproduction 0 · other 0\) · run 4 · all passing 2 · failing 1 · not run 0/)
+  assert.match(tc(), /\| T1 \| N3 Item detail fits \$\{c\.name\} \| test\/app_auditor_and_tester\/items_responsive_test\.dart:3 \| size matrix \(widget\) \| N3 \| ❌ 1\/2 \| — \|.*\| X\d+ \|/)
+  assert.match(tc(), /\| T2 \| N5 Delete item\? fits every size \(skipped: device-only\) \|[^\n]*\| ⏭ 0\/1 \|/)
+  assert.match(tc(), /\| T4 \| items flow N2 N3 N5 \| integration_test\/app_auditor_and_tester\/items_flow_test\.dart:1 \| device flow \| N2 N3 N5 \| — \| ⏳ 0\/1 \|/)
+  assert.doesNotMatch(tc(), /the app's own test/) // the app's own tests are not this plugin's test cases
+  assert.match(tc(), new RegExp(`### ${tid} · major · N3 Item detail · fixed\\n- \\*\\*Found by:\\*\\* T1 \`N3 Item detail fits \\$\\{c\\.name\\}\``))
+  assert.match(tc(), /- \*\*Cause:\*\* lib\/items\/detail\.dart:52 — a Row of a 200-pt price box and the title, no Expanded\n- \*\*Fix:\*\* lib\/items\/detail\.dart:52 — the title wrapped in Expanded/)
+  assert.match(tc(), /- \*\*Proof:\*\* `N3 Item detail fits iPhone SE 375x667` failed before the fix; N3 Item detail fits iPhone SE 375x667: failed before the fix, passes now/)
+  // a re-run of one instance by name keeps the other instances' results; a file that does not compile fails its tests
+  fs.writeFileSync(jf, [ev({ type: 'suite', suite: { id: 0, path: W } }), start(2, 'N3 Item detail fits iPhone SE 375x667', 3), done(2, 'success')].join('\n'))
+  run(['results', jf, '--on', 'widget'])
+  assert.match(tc(), /\| T1 \|[^\n]*\| ✅ 2\/2 \|/)
+  fs.writeFileSync(jf, [ev({ type: 'suite', suite: { id: 0, path: W } }), ev({ type: 'testStart', test: { id: 1, name: `loading ${W}`, suiteID: 0, line: null, url: null } }), ev({ type: 'testDone', testID: 1, result: 'error', hidden: false })].join('\n'))
+  assert.match(run(['results', jf, '--on', 'widget']), /files that did not load 1/)
+  assert.match(tc(), /\| T1 \|[^\n]*\| ❌ 2\/3 \|/)
+  // template names match whole names only: "fits ${x}" is not "N5 Delete item? fits every size"
+  assert.equal(nameRx('fits ${c.name}').test('N5 Delete item? fits every size'), false)
+  assert.equal(nameRx('N3 fits ${c.name}').test('N3 fits iPhone SE 375x667'), true)
+  // scanTests: escaped quotes, adjacent strings, raw strings, skip
+  assert.deepEqual(scanTests([['t.dart', "test('a\\'s', () {});\ntest(r'raw $x', () {});\ntestWidgets('one ' \"two\", (t) async {}, skip: true);"]]).map((t) => [t.name, t.skip]), [["a's", false], ['raw $x', false], ['one two', true]])
+  // a run in a test worktree records against the project's own test file
+  const Iw = path.join(`${pa}.worktrees`, 'r2', 'integration_test/app_auditor_and_tester/items_flow_test.dart')
+  fs.writeFileSync(jf, [ev({ type: 'testStart', test: { id: 3, name: 'items items flow N2 N3 N5', suiteID: 0, line: 1, url: `file://${Iw}` } }), ev({ type: 'testDone', testID: 3, result: 'success', skipped: false, hidden: false })].join('\n'))
+  run(['results', jf, '--on', 'ios-se'])
+  assert.match(tc(), /\| T4 \| items flow N2 N3 N5 \|[^\n]*\| ✅ 1\/1 \|/) // this pass replaces the earlier stopped run of the same test
+  // a by-hand defect is proven by evidence instead of a test; both, or neither, is refused
+  const hx = run(['finding', 'add', 'N2', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'R13 Items on ios-se: the list moved 12 pt down'])
+  assert.throws(() => run(['finding', 'fixed', hx, '--cause', 'lib/items/list.dart:20 — a padding of 12 added by X1', '--change', 'lib/items/list.dart:20 — the extra padding removed']), /exactly one proof/)
+  run(['finding', 'fixed', hx, '--cause', 'lib/items/list.dart:20 — a padding of 12 added by X1', '--change', 'lib/items/list.dart:20 — the extra padding removed', '--evidence', '.pipeline/screenshots/consistency-N2-ios-se: no region left'])
+  run(['finding', 'resolve', hx, 'no region left on ios-se'])
+  assert.match(tc(), /- \*\*Proof:\*\* by hand — \.pipeline\/screenshots\/consistency-N2-ios-se: no region left; no region left on ios-se/)
+  // findings carry a kind; a critical or major one says what the user sees
+  assert.throws(() => run(['finding', 'add', 'N3', 'major', 'no kind']), /--kind is required/)
+  assert.throws(() => run(['finding', 'add', 'N3', 'major', '--kind', 'layout', 'no impact']), /needs --impact/)
+  assert.throws(() => run(['finding', 'add', 'N3', 'major', '--kind', 'colours', '--impact', 'the user cannot read the price', 'x']), /--kind is required/)
+  const rx = run(['finding', 'add', 'N2', 'critical', '--kind', 'crash', '--impact', 'the app closes when the user opens the item list offline', 'crash offline on Android. Evidence: .pipeline/screenshots/offline.png'])
+  // reopen: a fix that a device run proves did not work goes back to the fixers, its old fix kept in the history
+  run(['finding', 'fixed', rx, '--cause', 'lib/items/list.dart:9 — the network error was not caught', '--change', 'lib/items/list.dart:9 — the error is caught and a message shown', '--test', 'items flow N2 N3 N5'])
+  run(['finding', 'pending', rx, 'items flow N2 N3 N5'])
+  assert.match(run(['finding', 'reopen', rx, 'items flow still fails: the app closes']), /reopened/)
+  const rf = JSON.parse(fs.readFileSync(file(), 'utf8')).findings.find((f) => f.id === rx)
+  assert.ok(rf.status === 'open' && !rf.pending && !rf.fix && rf.reopened[0].fix.cause.includes('not caught'))
+  // runinfo and the audit gate: the fix stage starts only on the audited code
+  const rif = path.join(pa, 'ri.json'); fs.writeFileSync(rif, JSON.stringify({ baseline: 'analyze 0 issue(s); own tests 2 passed, 0 failed', iosBase: 'abc' }))
+  run(['runinfo', 'set', rif]); fs.rmSync(rif)
+  assert.throws(() => run(['audit', 'check']), /no audit has finished/)
+  ga('git add -A && git -c user.email=t@t -c user.name=t commit -qm "tests"')
+  assert.match(run(['audit', 'done']), /audit recorded at commit/)
+  assert.equal(JSON.parse(run(['audit', 'check'])).iosBase, 'abc')
+  put1('lib/home.dart', 'changed after the audit')
+  assert.throws(() => run(['audit', 'check']), /uncommitted changes since the audit/)
+  ga('git add -A && git -c user.email=t@t -c user.name=t commit -qm "a later change"')
+  assert.throws(() => run(['audit', 'check']), /the code changed since the audit/)
+  ga('git reset -q --hard HEAD~1')
+  // stale lock files: a live git keeps a fresh index.lock, an old or ownerless one is removed
+  const gc = path.join(pa, 'gitcommon'); fs.mkdirSync(path.join(gc, 'worktrees', 'r1'), { recursive: true })
+  fs.writeFileSync(path.join(gc, 'index.lock'), ''); fs.writeFileSync(path.join(gc, 'worktrees', 'r1', 'index.lock'), '')
+  assert.equal(staleGitLocks(gc, true).length, 0, 'a git that runs now may own a fresh lock')
+  assert.equal(staleGitLocks(gc, true, Date.now() + 61000).length, 2, 'over 60 s old: stale even while some git runs')
+  assert.equal(staleGitLocks(gc, false).length, 2, 'no git runs: every lock is stale')
+  fs.rmSync(gc, { recursive: true })
+  // the report: plain-words summary, the problems that matter, by kind, by screen, what was and was not tested
+  assert.throws(() => run(['audit-report']), /audit-report <file\.json>/)
+  const rmf = path.join(pa, 'rm.json'); fs.writeFileSync(rmf, JSON.stringify({ devices: 'iPhone 17, iPhone SE, Android af-standard', scenarios: '- size matrix on 5 phones at text ×1/×2/×3\n- flow tests on 3 iPhones and Android' }))
+  run(['audit-report', rmf]); fs.rmSync(rmf)
+  const ar = () => fs.readFileSync(path.join(pa, '.pipeline/AUDIT_REPORT.md'), 'utf8')
+  assert.match(ar(), /^# App audit — demo\n\nAudit only: nothing in the app was changed\./)
+  assert.match(ar(), /\*\*Problems found:\*\* \d+ — \*\*1 critical\*\*/)
+  assert.match(ar(), new RegExp(`\\| ${rx} \\| critical \\| Items \\(N2\\) \\| the app closes when the user opens the item list offline \\| Crashes and errors \\| \\.pipeline/screenshots/offline\\.png \\|`))
+  assert.match(ar(), /## 6\. Not tested, and why[\s\S]*N5|## 6\. Not tested, and why[\s\S]*whether the app's own rules|## 6\. Not tested, and why/i)
+  assert.match(ar(), /- \*\*Devices:\*\* iPhone 17, iPhone SE, Android af-standard\./)
+  const rif3 = path.join(pa, 'ri3.json'); fs.writeFileSync(rif3, JSON.stringify({ skipped: ['iOS: the app did not build for iOS (finding X9), so nothing ran on an iPhone'], stashed: 'git stash "app-auditor-and-tester: before the audit" on branch main — restore with: git switch main && git stash pop' }))
+  run(['runinfo', 'set', rif3]); fs.rmSync(rif3)
+  assert.match(ar(), /## 6\. Not tested, and why\n- iOS: the app did not build for iOS/)
+  assert.match(ar(), /set aside so the audit could run on the committed code, not deleted: git stash .* git switch main && git stash pop/)
+  const rif2 = path.join(pa, 'ri2.json'); fs.writeFileSync(rif2, JSON.stringify({ stage: 'fix' })); run(['runinfo', 'set', rif2]); fs.rmSync(rif2)
+  assert.match(ar(), /^# App audit — demo\n\nAudit, then fixed:/)
+  assert.match(ar(), /## 7\. After the fix stage — how each problem was fixed/)
+  ga('git -c user.email=t@t -c user.name=t commit -q --allow-empty -m "a fix"')
+  assert.equal(JSON.parse(run(['audit', 'check'])).stage, 'fix', 'a stopped fix stage continues on its own commits')
+  ga('git reset -q --hard HEAD~1')
+  assert.match(ar(), new RegExp(`\\| ${rx} \\| critical \\|[^\\n]*\\| open \\|`))
+
+  // a re-mapped tree keeps the nodes found on the device (N7 Share) and never reuses an id; without N6 no test is owed for it
+  fs.writeFileSync(tf, JSON.stringify({ ...tree, nodes: tree.nodes.filter((n) => n.id !== 'N6'), branches: tree.branches.map((b) => ({ ...b, nodes: b.nodes.filter((x) => x !== 'N6') })) }))
+  assert.match(run(['tree', tf]), /no longer in the app: N6/); fs.rmSync(tf)
+  const st2 = JSON.parse(fs.readFileSync(file(), 'utf8'))
+  assert.ok(!st2.features.some((x) => x.id === 'N6') && st2.tree.nodes.N7 && st2.groups.items.includes('N7'))
+  assert.match(run(['node', 'add', 'N3', 'dialog', 'Rename', '--', 'tap', 'Rename']), /N8 added/) // N6 and N7 were used: never reused
+  process.env.PIPELINE_DIR = treeDir
+
+  const deadPid = (() => { const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }); return +r.stdout })()
+  // tree checks: a node that is its own parent, a loop of parents, a branch listed twice
+  const tl = checkTree({ nodes: [nd('N1', 'Home', 'screen', null, 'app launch', 'home'), nd('N2', 'A', 'screen', 'N2', 'tap', 'home'), nd('N3', 'B', 'screen', 'N4', 'tap', 'home'), nd('N4', 'C', 'screen', 'N3', 'tap', 'home')], branches: [{ name: 'home', nodes: ['N1', 'N2'] }, { name: 'home', nodes: ['N3', 'N4'] }] })
+  assert.ok(tl.some((x) => /N2: its parents loop \(N2 → N2\)/.test(x)) && tl.some((x) => /N3: its parents loop/.test(x)) && tl.some((x) => /branch "home" appears twice/.test(x)))
+  // a branch owns what its screens import (relative and package:<app>/), not only what tree.json lists
+  const ic = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-'))
+  for (const [f, t] of [['lib/a/screen.dart', "import 'widgets/card.dart';\nimport 'package:demo/core/theme.dart';\nimport 'package:flutter/material.dart';\npart 'screen.g.dart';"], ['lib/a/widgets/card.dart', "export '../../core/format.dart';"], ['lib/core/theme.dart', ''], ['lib/core/format.dart', ''], ['lib/a/screen.g.dart', ''], ['lib/other.dart', '']]) { fs.mkdirSync(path.dirname(path.join(ic, f)), { recursive: true }); fs.writeFileSync(path.join(ic, f), t) }
+  assert.deepEqual(importClosure(ic, ['lib/a/screen.dart'], 'demo'), ['lib/a/screen.dart', 'lib/a/screen.g.dart', 'lib/a/widgets/card.dart', 'lib/core/format.dart', 'lib/core/theme.dart'])
+  // a node id found on the device is not given to another node by a later tree.json
+  process.env.PIPELINE_DIR = path.join(pa, '.pipeline')
+  fs.writeFileSync(tf, JSON.stringify({ ...tree, nodes: [...tree.nodes.filter((n) => n.id !== 'N6'), nd('N7', 'Something else', 'screen', 'N1', 'tap X', 'home')], branches: [...tree.branches.map((b) => ({ ...b, nodes: b.nodes.filter((x) => x !== 'N6') })), { name: 'x', nodes: ['N7'], files: [] }] }))
+  assert.throws(() => run(['tree', tf]), /N7 is the id of "Share", found on the device — give this node an unused id \(N9 or higher\)/); fs.rmSync(tf)
+  // affected without --root, from the app folder; and an app in a subfolder of its repository (paths relative to the app)
+  const cwd0 = process.cwd(); process.chdir(pa)
+  try { put1('lib/items/detail.dart', 'x3'); assert.deepEqual(JSON.parse(run(['affected', head])).nodes.slice(0, 2), ['N2', 'N3']) } finally { execSync('git checkout -q -- .', { cwd: pa }); process.chdir(cwd0) }
+  const mono = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-')), appd = path.join(mono, 'app')
+  fs.mkdirSync(path.join(appd, 'lib'), { recursive: true }); fs.writeFileSync(path.join(appd, 'lib/home.dart'), 'a')
+  execSync('git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm base', { cwd: mono })
+  const mbase = execSync('git rev-parse HEAD', { cwd: mono, encoding: 'utf8' }).trim()
+  fs.writeFileSync(path.join(appd, 'lib/home.dart'), 'b')
+  assert.equal(JSON.parse(run(['affected', mbase, '--root', appd])).changed, 1)
+  process.env.PIPELINE_DIR = treeDir
+  // stuck checks: timestamps past 99 minutes, a run where every test was skipped
+  assert.equal(staleOf('100:03 +5: N7 flow\n', 11, true, true).state, 'stalled')
+  assert.equal(staleOf('100:03 +5: N7 flow\n', 11, true, true).test, 'N7 flow')
+  assert.equal(staleOf('00:01 +0 ~2: All tests skipped.\n', 30, false, false).state, 'finished')
+  // layout lint: 1.5 is not "switched off"; a URL is not a comment
+  const l3 = layoutLint([['lib/b.dart', ['MediaQuery.withClampedTextScaling(maxScaleFactor: 1.5, child: c)', 'Text(t, textScaleFactor: 1.3)', "Image.network('https://x.example/a.png', width: 400)"].join('\n')]])
+  assert.deepEqual(l3.map((x) => x.split(': ')[1].slice(0, 2)), ['R3'])
+  // killing a stuck run: the flutter tool for that device, never the shell or agent that called the command
+  const rows = [
+    { pid: 10, exe: '/bin/zsh', cmd: 'zsh -c node pipeline.mjs app-restart SIM-1 --platform ios --app com.example.flutter_demo' },
+    { pid: 11, exe: '/Users/u/Flutter Workspace/flutter/bin/cache/dart-sdk/bin/dart', cmd: 'dart flutter_tools.snapshot test integration_test -d SIM-1' },
+    { pid: 12, exe: '/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild', cmd: 'xcodebuild -destination id=SIM-1' },
+    { pid: 13, exe: '/usr/local/bin/node', cmd: 'node mobilecli agent install --device SIM-1' },
+    { pid: 14, exe: '/Users/u/flutter/bin/cache/dart-sdk/bin/dart', cmd: 'dart flutter_tools.snapshot test -d SIM-12' }, // another device
+    { pid: 15, exe: '/Users/u/flutter/bin/cache/dart-sdk/bin/dart', cmd: 'dart pipeline-caller -d SIM-1' }, // the caller's ancestor
+  ]
+  assert.deepEqual(devicePids(rows, 'SIM-1', false, new Set([15])), [11])
+  assert.deepEqual(devicePids(rows, 'SIM-1', true, new Set([15])), [11, 12, 13])
+  // two claimers racing for a lock whose holder exited: exactly one gets it
+  const raceHome = fs.mkdtempSync(path.join(os.tmpdir(), 'race-'))
+  let twice = 0
+  for (let k = 0; k < 25; k++) {
+    fs.writeFileSync(path.join(raceHome, 'devices.lock'), JSON.stringify({ project: '/p/dead', since: 't', pid: deadPid }))
+    const out = execSync(`for p in a b c; do APP_FACTORY_HOME="${raceHome}" APP_FACTORY_HOLDER=${process.pid} node "${process.argv[1]}" devices claim /p/$p 2>&1 & done; wait`, { encoding: 'utf8' })
+    if ((out.match(/devices claimed for/g) || []).length !== 1) twice++
+  }
+  assert.equal(twice, 0, 'a dead lock was taken by more than one claimer')
+
+  // compare: a fixer's change broke what passed before; another finding's failing proof is not a regression
+  const mk = (rs) => rs.map(([n, l, st], i) => [JSON.stringify({ type: 'testStart', test: { id: i + 1, name: n, suiteID: 0, line: l, url: 'file:///p/test/app_auditor_and_tester/a_test.dart' } }), JSON.stringify({ type: 'testDone', testID: i + 1, result: st, skipped: false, hidden: false })].join('\n')).join('\n')
+  const rb = parseJsonReport(mk([['N1 a', 1, 'success'], ['N2 b', 2, 'error'], ['N3 c', 3, 'success']]), '/p'), ra = parseJsonReport(mk([['N1 a', 1, 'error'], ['N2 b', 2, 'error'], ['N3 c', 3, 'success']]), '/p')
+  assert.deepEqual(regressions(rb, ra), ['test/app_auditor_and_tester/a_test.dart:1 N1 a — failed'])
+  assert.deepEqual(regressions(rb, rb), [])
+
+  // locks: the holder is the Claude Code process; a lock whose process exited is taken over, a live one never
+  assert.equal(pidAlive(deadPid), false); assert.equal(pidAlive(process.pid), true)
+  const fakePs = { 50: '40 /bin/zsh', 40: '30 /Users/x/.vscode/extensions/anthropic.claude-code-2.1.283/resources/native-binary/claude', 30: '1 /Applications/Code' }
+  assert.equal(claudePid(50, (p) => fakePs[p] || ''), 40)
+  assert.equal(claudePid(30, (p) => fakePs[p] || ''), null)
+  const lockHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lockhome-')), oldHome = process.env.APP_FACTORY_HOME
+  process.env.APP_FACTORY_HOME = lockHome
+  process.env.APP_FACTORY_HOLDER = String(deadPid); run(['devices', 'claim', '/p/dead'])
+  process.env.APP_FACTORY_HOLDER = String(process.pid)
+  assert.match(run(['devices', 'claim', '/p/live']), /claimed for \/p\/live — taken over from \/p\/dead \(Claude Code process \d+, exited\)/)
+  assert.throws(() => run(['devices', 'claim', '/p/other']), /in use by \/p\/live since .* its Claude Code process \d+ is still running/)
+  fs.writeFileSync(path.join(lockHome, 'devices.lock'), JSON.stringify({ project: '/p/old', since: 't' })) // written by app-factory: no pid
+  assert.throws(() => run(['devices', 'claim', '/p/other']), /no process recorded, so it cannot be checked/)
+  if (oldHome === undefined) delete process.env.APP_FACTORY_HOME; else process.env.APP_FACTORY_HOME = oldHome
+  delete process.env.APP_FACTORY_HOLDER
+
+  // timing: start → pause for questions → resume → end; an interruption is not counted as working time
+  const T = (iso, args) => { process.env.PIPELINE_NOW = iso; try { return run(args) } finally { delete process.env.PIPELINE_NOW } }
+  T('2026-10-05T09:00:00Z', ['timing', 'start', 'design-import'])
+  T('2026-10-05T09:01:00Z', ['log', 'design-import', 'importing'])
+  assert.match(T('2026-10-05T09:12:00Z', ['timing', 'start', 'contract']), /already running/) // same call, 11 min of import
+  T('2026-10-05T09:20:00Z', ['log', 'contract', 'writing the contract'])
+  T('2026-10-05T09:30:00Z', ['timing', 'pause', 'questions in the chat'])
+  assert.match(T('2026-10-05T09:40:00Z', ['timing']), /paused · elapsed 30 min · working 30 min/)
+  T('2026-10-05T09:45:00Z', ['timing', 'start', 'build']) // resumes after 15 min of questions
+  T('2026-10-05T10:00:00Z', ['log', 'build', 'building'])
+  T('2026-10-05T12:00:00Z', ['timing', 'start', 'build']) // that call died at 10:00 — 2 h with no activity
+  T('2026-10-05T12:30:00Z', ['log', 'audit', 'auditing'])
+  assert.match(T('2026-10-05T13:00:00Z', ['timing', 'end']), /ended · elapsed 4 h 0 min · working 1 h 45 min · paused for questions 15 min · interrupted 2 h 0 min/)
+  const tmd = fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')
+  assert.match(tmd, /## Timing — ended/)
+  assert.match(tmd, /paused: questions in the chat/)
+  assert.match(tmd, /\| contract \| .* \| .* \| 0 min \|/)
+  // time spent per phase: gaps go to the phase of the earlier line; a gap over 30 min is an interruption
+  T('2026-10-05T14:00:00Z', ['log', 'test-a', 'start']); T('2026-10-05T14:20:00Z', ['log', 'test-b', 'start']); T('2026-10-05T14:30:00Z', ['log', 'test-a', 'again']); T('2026-10-05T15:30:00Z', ['log', 'test-b', 'after a long gap'])
+  const busy = fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')
+  assert.match(busy, /\| test-a \| .* \| .* \| 20 min \|/) // 14:00→14:20 counted; 14:30→15:30 (60 min) is an interruption
+  assert.match(busy, /\| test-b \| .* \| .* \| 10 min \|/)
+  assert.throws(() => run(['timing', 'start']), /timing start <stage>/)
+
+  // devices: one machine-wide lock; the same project may claim again; another project is refused; only the holder releases
+  process.env.APP_FACTORY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'afhome-'))
+  assert.equal(run(['devices', 'status']), 'free')
+  assert.match(run(['devices', 'claim', '/p/a']), /devices claimed for \/p\/a/)
+  assert.match(run(['devices', 'claim', '/p/a']), /already held by \/p\/a/)
+  assert.throws(() => run(['devices', 'claim', '/p/b']), /in use by \/p\/a since/)
+  assert.throws(() => run(['devices', 'release', '/p/b']), /held by \/p\/a, not \/p\/b/)
+  assert.match(run(['devices', 'release', '/p/a']), /released by \/p\/a/)
+  assert.match(run(['devices', 'claim', '/p/b']), /claimed for \/p\/b/)
+
+  // cleanup: deletes the run's leftovers only; keeps source, state and unknown files; devices only with the lock
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'clean-'))
+  const g = (c) => execSync(c, { cwd: proj, stdio: 'ignore' })
+  const put = (f) => { fs.mkdirSync(path.dirname(path.join(proj, f)), { recursive: true }); fs.writeFileSync(path.join(proj, f), 'x') }
+  fs.writeFileSync(path.join(proj, '.gitignore'), '.pipeline/\nbuild/\n.dart_tool/\ncoverage/\n')
+  put('lib/main.dart')
+  g('git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm base')
+  g(`git worktree add -q "${proj}.worktrees/ui" -b qa-r1-2`); g('git branch qa-release-2.0') // a runner branch, and a user's own
+  for (const f of ['build/ios/x', '.dart_tool/flutter_build/y', 'coverage/lcov.info', '.pipeline/probe-backup/a.dart', '.pipeline/screenshots/s.png', '.pipeline/state.json', 'lib/view.dart.bak', 'notes.txt']) put(f)
+  assert.match(run(['cleanup', proj]), /cleanup: freed/) // not done: evidence stays
+  assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')) && /qa-r1-2/.test(execSync("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' })))
+  assert.match(run(['cleanup', proj, '--done']), /cleanup: freed .* — deleted \d+ item/)
+  for (const f of ['build', '.dart_tool', 'coverage', '.pipeline/probe-backup', 'lib/view.dart.bak']) assert.ok(!fs.existsSync(path.join(proj, f)), `${f} should be gone`)
+  assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')), 'screenshots stay: TESTCASES.md links to them as evidence')
+  assert.ok(!fs.existsSync(`${proj}.worktrees`), 'worktree folder should be gone')
+  for (const f of ['lib/main.dart', '.pipeline/state.json', 'notes.txt']) assert.ok(fs.existsSync(path.join(proj, f)), `${f} should stay`)
+  assert.equal(execSync("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' }).trim(), 'qa-release-2.0') // the user's branch stays
+  assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /## Cleanup[\s\S]*notes.txt — untracked and not a known leftover/)
+  run(['cleanup', proj, '--devices']) // the device lock is held by /p/b (above): no device may be touched
+  assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /device lock is held by \/p\/b, not by this project; none deleted/)
+
+  // stop / resume: frees the locks and records the stop; resume takes them back; the stop time is not "questions"
+  process.env.APP_FACTORY_NO_DEVICES = '1'
+  process.env.PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-stop-'))
+  process.env.APP_FACTORY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'afhome-stop-'))
+  run(['init', 'PRD.md'])
+  T('2026-10-05T10:00:00Z', ['timing', 'start', 'build'])
+  run(['claim'])
+  run(['devices', 'claim', '/p/s'])
+  const st = T('2026-10-05T10:30:00Z', ['stop', '/p/s', '--run', 'wf_abc123'])
+  assert.match(st, /device lock released/)
+  assert.match(st, /run lock released/)
+  assert.ok(!fs.existsSync(lock()))
+  assert.equal(run(['devices', 'status']), 'free')
+  assert.match(run(['timing']), /^stopped by the user · elapsed 30 min · working 30 min/)
+  assert.throws(() => run(['devices', 'claim', '/p/other']) && run(['resume', '/p/s']), /in use by \/p\/other/) // another project took the devices: resume refused…
+  assert.ok(!fs.existsSync(lock())) // …and the run lock is not left behind
+  run(['devices', 'release', '/p/other'])
+  assert.equal(T('2026-10-05T11:30:00Z', ['resume', '/p/s']), 'resumed: run lock taken, devices claimed; relaunch workflow run wf_abc123')
+  assert.ok(fs.existsSync(lock()))
+  assert.match(run(['devices', 'status']), /in use by \/p\/s/)
+  assert.match(T('2026-10-05T12:00:00Z', ['timing']), /^running · elapsed 2 h 0 min · working 1 h 0 min · paused for questions 0 min · stopped by the user 1 h 0 min/)
+  assert.throws(() => run(['resume', '/p/s']), /not stopped with `stop`/)
+  run(['devices', 'release', '/p/s']); run(['devices', 'claim', '/p/x'])
+  assert.match(run(['stop', '/p/s']), /devices left alone — they are held by \/p\/x/)
+  // stale: a run that prints, finishes, hangs, or loses its app or device
+  const log = '00:00 +0: loading /p/integration_test/a_test.dart\nRunning Xcode build...\nXcode build done. 24.0s\n00:41 +0: F1 First launch N1\n'
+  assert.equal(staleOf(log, 3, true, true).state, 'running')
+  assert.deepEqual([staleOf(log, 11, true, true).state, staleOf(log, 11, true, true).file, staleOf(log, 11, true, true).test], ['stalled', '/p/integration_test/a_test.dart', 'F1 First launch N1'])
+  assert.match(staleOf(log, 2.5, false, true).why, /app is not running/)
+  assert.equal(staleOf('Running Xcode build...\n', 2.5, false, true).state, 'running', 'still building: no app yet is normal')
+  assert.match(staleOf(log, 0.5, true, false).why, /device is not running/)
+  assert.equal(staleOf(`${log}00:59 +1: All tests passed!\n`, 30, false, false).state, 'finished')
+  const sl = path.join(os.tmpdir(), `stale-${process.pid}.log`); fs.writeFileSync(sl, log); assert.equal(JSON.parse(run(['stale', sl])).state, 'running'); fs.rmSync(sl)
+  // layout-lint: frame copies flagged, normal sizes and marked lines not
+  const ll = layoutLint([['lib/ui/a.dart', ['SizedBox(width: 375, height: 44)', 'Container(height: 812)', 'width: MediaQuery.sizeOf(context).width * 0.12,', 'Positioned(top: 780, left: 16, child: b)', 'Positioned(top: 8, right: 8, child: badge)', 'SizedBox(width: 48, height: 48)', 'ConstrainedBox(constraints: BoxConstraints(maxWidth: 600)) // layout-ok: tablet cap', '// layout-ok: the map is full-bleed', 'SizedBox(height: 900)', 'ConstrainedBox(constraints: BoxConstraints(maxWidth: 342))'].join('\n')]])
+  assert.deepEqual(ll.map((x) => x.split(':')[1]), ['1', '2', '3', '4'])
+  const l2 = layoutLint([['lib/a.dart', ['if (MediaQuery.orientationOf(context) == Orientation.landscape) {', 'MediaQuery(data: d.copyWith(textScaler: TextScaler.noScaling), child: app)', 'return MediaQuery.withNoTextScaling(child: child);', 'final w = MediaQuery.of(context).size.width;', 'final p = MediaQuery.paddingOf(context);', 'OrientationBuilder(builder: (c, o) => x) // layout-ok: a video player'].join('\n')]])
+  assert.deepEqual(l2.map((x) => x.split(': ')[1].slice(0, 3)), ['R1 ', 'R7 ', 'R7 ', 'R12'])
+  assert.match(l2[3], /use MediaQuery\.sizeOf\(context\)/)
+  // portability: our glob matcher agrees with Node's path.matchesGlob on every pattern the plugin uses
+  const pats = [...ALLOWED, 'integration_test/**', 'dart_test.yaml', 'ios/Podfile.lock', 'ios/Runner.xcworkspace/**', 'ios/Flutter/**', 'lib/domain/**', 'test/ui/**', 'lib/main.dart']
+  const files = ['lib/a.dart', 'lib/ui/x/y.dart', 'libx/a.dart', 'test/ui/fits_screen.dart', 'integration_test/a_test.dart', 'dart_test.yaml', 'ios/Runner.xcworkspace/contents.xcworkspacedata', 'ios/Flutter/Generated.xcconfig', 'ios/Podfile.lock', 'design/screens/a.context.md', 'CONTRACT.md', 'notes.txt', 'scratch/t.txt', 'pubspec.yaml', '.gitignore', 'README.md', 'lib/main.dart', 'lib/domain/m.dart']
+  if (typeof path.matchesGlob === 'function') for (const g of pats) for (const f of files) assert.equal(globMatch(f, g), path.matchesGlob(f, g), `${f} ~ ${g}`)
+  const host = JSON.parse(run(['host'])); assert.equal(host.os, process.platform); assert.equal(typeof host.ios, 'boolean')
+  assert.ok(+run(['freemem']) > 0 && +run(['freedisk', os.tmpdir()]) >= 0)
+  return 'selftest ok'
+}
+
+try {
+  const argv = process.argv.slice(2)
+  // Device commands never write state and can take minutes (device-reset waits for a boot): outside the write lock,
+  // which other writers take over after 30 s.
+  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
+} catch (e) {
+  console.error(`pipeline: ${e.message}`)
+  process.exit(1)
+}

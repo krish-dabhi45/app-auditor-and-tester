@@ -1,0 +1,12 @@
+{
+  "name": "app-auditor-and-tester-dev",
+  "owner": { "name": "mach" },
+  "description": "Local dev marketplace for the app-auditor-and-tester plugin",
+  "plugins": [
+    {
+      "name": "app-auditor-and-tester",
+      "source": "./",
+      "description": "Existing Flutter app: audit (tree, explore, responsive + flow tests, real-user journeys) → report for your head → on continue, fix + consistency check"
+    }
+  ]
+}
