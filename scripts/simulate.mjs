@@ -2,12 +2,13 @@
 // parallel, for each scenario below — the audit stage (the default) and the fix stage. Run after every change to the
 // workflow: node scripts/simulate.mjs
 import fs from 'node:fs'
+import { check as guardCheck } from './guard.mjs'
 const src = fs.readFileSync(new URL('../workflows/test-app.js', import.meta.url), 'utf8').replace(/^export const meta = /m, 'const meta = ')
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
 
 const st = (b = 0, p = 0) => ({ blocking: b, pendingDevice: p })
 const BR = (n) => Array.from({ length: n }, (_, i) => ({ name: `b${i + 1}`, nodes: [`N${i + 1}`] }))
-const SETUP = { ready: true, reason: '', projectDir: '/p/app', iosHost: true, hostOs: 'darwin', bundleId: 'com.x.app', applicationId: 'com.x.app', iosExecutable: 'Runner', baseline: 'analyze 2 issue(s); own tests 5 passed, 0 failed', baselineCommit: 'b0a5e11', iosApp: 'build/ios/iphonesimulator/My App.app', android: true, landscape: false, tablets: false }
+const SETUP = { ready: true, reason: '', projectDir: '/p/app', iosHost: true, iosProject: true, androidSdk: true, hostOs: 'darwin', bundleId: 'com.x.app', applicationId: 'com.x.app', iosExecutable: 'Runner', baseline: 'analyze 2 issue(s); own tests 5 passed, 0 failed', baselineCommit: 'b0a5e11', iosApp: 'build/ios/iphonesimulator/My App.app', android: true, landscape: false, tablets: false }
 // what `audit check` hands the fix stage
 const FIX_SETUP = { ...SETUP, iosBase: 'IB', androidBase: 'AB', baselineDevices: ['ios-17', 'ios-se', 'ios-pro-max'], branches: BR(2), blocked: [] }
 async function sim(name, args, over = {}) {
@@ -95,7 +96,9 @@ check(/audit done/.test(close) && /cleanup "\/p\/app"` \(no --done, no --devices
 check(/git status --porcelain -- \. ':!\.pipeline'/.test(x.prompts.setup) && /timing start audit/.test(x.prompts.setup), 'setup refuses uncommitted user work and starts the audit clock')
 check(/it decides on its own whether a previous unfinished attempt here is still usable[^]*log exactly what it returns/.test(x.prompts.setup), 'setup logs init\'s own continue-or-clear decision instead of silently trusting or discarding old state')
 check(/Build the app now, directly/.test(x.prompts.setup) && /never a reason to stop, ask, or wait/.test(x.prompts.setup) && /rm -rf build\/ios\/iphonesimulator/.test(x.prompts.setup) && /Never return ready=false because of a build/.test(x.prompts.setup) && /unblock --flutter/.test(x.prompts.setup) && /flutter" clean/.test(x.prompts.setup), 'audit setup builds the app itself without asking; a failed build is unblocked, cleaned and rebuilt once, and never stops the run')
-check(/gem install cocoapods --user-install/.test(x.prompts.setup) && /sdkmanager" --licenses/.test(x.prompts.setup) && /sdkmanager" --install "<the package/.test(x.prompts.setup), 'a missing CocoaPods, unaccepted SDK license, or missing SDK package is installed on the spot, not treated as a code failure')
+check(/gem install cocoapods --user-install && export PATH="\$\(ruby -e 'puts Gem\.user_dir'\)\/bin:\$PATH"/.test(x.prompts.setup) && /export JAVA_HOME="[^"]+" && yes \| "[^"]+\/sdkmanager" --licenses/.test(x.prompts.setup) && /with `--install "<the package, exactly as the error names it>"`/.test(x.prompts.setup), 'a missing CocoaPods (then put on PATH), unaccepted SDK license, or missing SDK package is installed on the spot, with JAVA_HOME set')
+check(/the tool could not be installed[^\n]*untested <ios\|android> "<the tool> could not be installed[^\n]*iosBuildIssue \/ androidBuildIssue = "tool" — never a finding/.test(x.prompts.setup) && /it still fails with an error in the app's own code or project files/.test(x.prompts.setup), 'a tool that cannot be installed is "not tested here"; only an error in the app\'s own code is a build finding')
+check(/record it with `[^`]*baseline <baselineCommit>`/.test(x.prompts.setup), 'setup records the baseline commit the next start compares the app\'s code with')
 check(/install it yourself, immediately, with `yes \|`[^]*never stop the run and never ask the user to install it themselves/.test(x.prompts.setup) && /Xcode itself \(the App Store, a human sign-in\) cannot be installed this way/.test(x.prompts.setup), 'every agent is told to self-install a missing tool rather than stop or ask, with Xcode named as the one honest exception')
 check(/sdkmanager" --install "system-images;android-35/.test(x.prompts.devices) && /yes \|/.test(x.prompts.devices) && /never asking/.test(x.prompts.devices), 'a missing Android system image is installed before the run gives up on Android')
 check(/stash push -u -m "app-auditor-and-tester: your uncommitted work, set aside before the audit" -- \. ':!\.pipeline'/.test(x.prompts.setup) && !/commit or stash them, then run again/.test(x.prompts.setup) && /devicesClaimed = false/.test(x.prompts.setup), 'uncommitted work is set aside (stashed), never refused or deleted; busy devices never stop setup')
@@ -140,7 +143,7 @@ show(x); check(!together(x, 'fix r1 lane1', 'fix r1 lane2') && x.calls.includes(
 x = await sim('audit: Linux → the emulator is gated on 4 GB, limited, software-rendered; Gradle capped', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })
 const lin = x.prompts['test A1 Android runner']
 check(/make-room --root "\/p\/app" --need 4096/.test(lin) && /NOT ENOUGH MEMORY → do not start the emulator/.test(lin) && /-avd af-standard -memory 2048 -cores 2 -gpu swiftshader -no-snapshot-save/.test(lin), 'Linux: make-room must leave 4096 MB free or the emulator is not started; 2 GB, 2 cores, software rendering')
-check(/GRADLE_OPTS="-Dorg\.gradle\.jvmargs=-Xmx2g -Dkotlin\.daemon\.jvm\.options=-Xmx1536m" "[^"]*flutter" test integration_test/.test(lin) && /make-room --root "\/p\/app" --gradle-only/.test(lin) && /GRADLE_OPTS=[^`]*build apk --debug`, then `[^`]*make-room --root "\/p\/app" --gradle-only/.test(x.prompts['explore setup']), 'Android builds and device tests run with Gradle capped, and its daemons are stopped after them')
+check(/GRADLE_OPTS="-Dorg\.gradle\.jvmargs=-Xmx2000m -Dkotlin\.daemon\.jvm\.options=-Xmx1500m" "[^"]*flutter" test integration_test/.test(lin) && /make-room --root "\/p\/app" --gradle-only/.test(lin) && /GRADLE_OPTS=[^`]*build apk --debug`, then `[^`]*make-room --root "\/p\/app" --gradle-only/.test(x.prompts['explore setup']), 'Android builds and device tests run with Gradle capped, and its daemons are stopped after them')
 check(/GRADLE_OPTS=[^`]*build apk --debug/.test(x.prompts.setup) && /make-room --root "\/p\/app"`/.test(x.prompts.devices) && /make-room --root "\/p\/app"`/.test(x.prompts['audit report + close']) && !/shut down every booted simulator/.test(x.prompts['audit report + close']), 'setup builds capped; the device setup and the close free memory with make-room, never with xcrun on Linux')
 check(Object.values(x.prompts).filter((p) => /Project directory:/.test(p)).every((p) => /no sudo, no kill\/pkill\/killall\/taskkill/.test(p)), 'every agent is told never to touch the computer itself')
 x = await sim('audit: macOS → the emulator is gated on 2 GB, hardware-rendered', undefined)
@@ -189,7 +192,7 @@ x = await sim('fix: "fix" typed after the command', 'fix')
 check(x.res.stage === 'fix' && /audit check/.test(x.prompts.setup), 'the word fix selects the fix stage')
 
 x = await sim('audit: Linux without KVM → no emulator boot is tried; the report says why', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: '' }, androidSkip: 'KVM requires a CPU that supports vmx or svm', freeMemoryMB: 4000 } })
-show(x); check(/emulator" -accel-check/.test(x.prompts.devices) && !x.calls.some((c) => /Android runner|senior QA Android|^explore \d/.test(c)) && /this computer cannot run one \(KVM requires a CPU that supports vmx or svm\)/.test(x.prompts['audit report + close']) && x.calls.includes('write b1') && x.res.done === true, 'the acceleration check runs first; without it nothing waits on a boot, the widget tests still run, and section 6 gives the reason')
+show(x); check(/emulator" -accel-check/.test(x.prompts.devices) && !x.calls.some((c) => /Android runner|senior QA Android|^explore \d/.test(c)) && /this computer cannot run one \(KVM requires a CPU that supports vmx or svm\)/.test(x.prompts['audit report + close']) && x.calls.includes('write b1') && x.res.done === true, 'the acceleration check runs first; without it nothing waits on a boot, the widget tests still run, and section 8 of the report gives the reason')
 
 x = await sim('fix: no device → the fixes still run once, proven by widget tests', FIX, { setup: { ...FIX_SETUP, devicesClaimed: false } })
 show(x); check(x.calls.includes('plan fixes r1') && !x.calls.some((c) => c.startsWith('test setup') || c.startsWith('android setup')) && x.logs.some((l) => /no device for the fix stage/.test(l)) && /"fixSkipped":\["Devices: the shared simulators/.test(x.prompts['report + cleanup + release']) && x.res.done === false, 'fixers run, device re-runs are skipped and recorded; not done')
@@ -255,6 +258,57 @@ show(x); check(x.res.done === false && x.logs.some((l) => /app's own tests WORSE
 
 x = await sim('fix: no Android emulator → not done', FIX, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 4000 } })
 show(x); check(x.res.done === false && !x.calls.some((c) => /Android/.test(c)) && x.logs.some((l) => /Android test pass did not run/.test(l)), 'an app with Android is not done without its Android pass')
+
+// ───────────────────────────── platforms: only what the app has; a setup limit is never a problem ─────────────────────────────
+const close0 = (p) => JSON.parse(p.match(/runinfo set <that file>`: (\{.*?\})\n/)[1])
+x = await sim('audit: an Android-only app on a Mac → no iOS step, iOS not applicable, no iOS problem', undefined, { setup: { ...SETUP, iosProject: false, bundleId: '', iosApp: '' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })
+show(x); let ci = close0(x.prompts['audit report + close'])
+check(!x.calls.some((c) => /iOS runner|^senior QA \d|probes/.test(c)) && x.calls.includes('test A1 Android runner') && /the Android emulator/.test(x.prompts['explore 1']), 'an app with no ios/ project runs everything on Android')
+check(ci.platforms.ios.inApp === false && ci.platforms.ios.tested === false && ci.platforms.ios.note === '' && !ci.skipped.some((s) => /^iOS/.test(s)), 'iOS is recorded as not part of the app — not as untested, and never as a problem')
+check(x.logs.some((l) => /iOS: the app has no iOS project/.test(l)) && !x.logs.some((l) => /did not build for iOS/.test(l)), 'the run says why iOS is absent; no build failure is invented for it')
+check(/only when iosProject and iosHost/.test(x.prompts.setup) && /never one the app has no project for/.test(x.prompts.setup) && /host --root \. --sdk "/.test(x.prompts.setup), 'setup builds a platform only when the app has it and this computer can build it, decided by the script')
+
+x = await sim('fix: an iOS-only app → no Android step, and done without one', FIX, { setup: { ...FIX_SETUP, android: false, applicationId: '' }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000 } })
+show(x); check(!x.calls.some((c) => /Android/.test(c)) && x.res.done === true && !x.logs.some((l) => /Android test pass did not run/.test(l)), 'an app with no android/ project is done without an Android pass')
+
+x = await sim('audit: the app has iOS but this computer has no Xcode → iOS not tested, said plainly, not a problem', undefined, { setup: { ...SETUP, iosHost: false }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })
+show(x); ci = close0(x.prompts['audit report + close'])
+check(ci.skipped.some((s) => /^iOS: not tested on this computer — iOS apps are built only on macOS with Xcode, and Xcode is not installed here; this is a limit of the test setup, not a problem in the app$/.test(s)) && ci.platforms.ios.inApp === true && ci.platforms.ios.tested === false && /cannot build iOS/.test(ci.platforms.ios.note), 'a missing Xcode is "not tested here" with the reason, in the report — never a finding')
+
+x = await sim('audit: the app has Android but this computer has no Android SDK → Android not tested, not a problem', undefined, { setup: { ...SETUP, androidSdk: false }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000 } })
+show(x); ci = close0(x.prompts['audit report + close'])
+check(!x.calls.some((c) => /Android/.test(c)) && ci.skipped.some((s) => /^Android: not tested on this computer — it has no Android SDK; this is a limit of the test setup, not a problem in the app$/.test(s)) && /no Android SDK/.test(ci.platforms.android.note), 'a missing Android SDK is "not tested here", never a build failure')
+
+x = await sim('audit: findings carry their platform; setup limits are recorded as not tested', undefined)
+check(Object.values(x.prompts).filter((p) => /Project directory:/.test(p)).every((p) => /--os <ios\|android\|both>/.test(p) && /is never a finding — record it with `[^`]*untested <ios\|android\|both>/.test(p)), 'every agent files a finding with its platform, and records a setup limit with untested')
+check(/untested android "the emulator was not started: <its message>"/.test(x.prompts['test A1 Android runner']) && /untested android "the emulator did not boot/.test(x.prompts['test A1 Android runner']) && !/critical finding "Android emulator/.test(x.prompts['test A1 Android runner']), 'too little memory, too little disk, or a failed boot is "not tested", never a problem in the app')
+check(/--kind crash --os <ios\|android> --impact "the app cannot be built/.test(x.prompts.setup), 'a real build failure names its platform')
+check(/not a defect: file nothing, only list it in dismissed/.test(x.prompts['layout suspects']), 'a layout suspect its tests disprove is not filed as a problem')
+x = await sim('fix: the app has Android, this computer has no Android SDK → the fix stage can still finish', FIX, { setup: { ...FIX_SETUP, androidSdk: false }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000 } })
+show(x); check(x.res.done === true && !x.calls.some((c) => /Android/.test(c)) && !x.logs.some((l) => /Android test pass did not run/.test(l)), 'an Android pass this computer cannot run never blocks done — the report says Android was not tested here')
+
+x = await sim('audit: the Android runner ran no test → Android is not recorded as covered', undefined, { 'test A1 Android runner': { testsRun: 0, passed: 0, failed: 0, testsFixed: [], filed: [], blocked: [], resolved: [], ...st() } })
+ci = close0(x.prompts['audit report + close'])
+check(ci.androidBase === null && ci.iosBase === 'B' && ci.platforms.android.tested === false, 'a device phase that ran nothing leaves no base: the fix stage then runs every Android flow test')
+x = await sim('fix: the audit left no Android base → every Android flow test runs', FIX, { setup: { ...FIX_SETUP, androidBase: null } })
+check(/name = "" \(every flow test\)/.test(x.prompts['android setup A1']) && !/affected/.test(x.prompts['android setup A1']), 'no earlier Android run to compare with: the first Android round runs all of them')
+
+x = await sim('audit: a build tool cannot be installed → iOS not tested here, not an app bug', undefined, { setup: { ...SETUP, iosBuilt: false, iosBuildIssue: 'tool' } })
+ci = close0(x.prompts['audit report + close'])
+check(ci.skipped.some((s) => /^iOS: not tested on this computer — a build tool could not be installed/.test(s)) && !ci.skipped.some((s) => /critical problem/.test(s)) && /could not be installed/.test(ci.platforms.ios.note), 'a tool that would not install is a setup limit in the report, not "the critical problem in section 3"')
+x = await sim('fix: the final audit stops its Android build\'s Gradle daemons', FIX)
+check(/when done, `[^`]*make-room --root "\/p\/app" --gradle-only`/.test(x.prompts['final audit + fix']) && /device-reset itself fails[^`]*`[^`]*untested ios/.test(x.prompts['final audit + fix']), 'the final audit stops its daemons; a device that will not come back after a reset is "not tested", not an app hang')
+x = await sim('fix: a consistency regression names the platform of its device', FIX)
+check(/--kind layout --os ios --impact/.test(x.prompts['consistency ios-17']) && /--kind layout --os ios --impact/.test(x.prompts['consistency ios-se']), 'each consistency checker files on the platform of its own device')
+
+// every command the prompts tell an agent to run passes the plugin's own guard — a refused command would stall a step
+{
+  const cmds = new Set()
+  for (const run of [await sim('guard sweep: audit', undefined), await sim('guard sweep: fix', FIX), await sim('guard sweep: Linux', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })])
+    for (const p of Object.values(run.prompts)) for (const m of p.matchAll(/`([^`\n]{3,})`/g)) cmds.add(m[1])
+  const refused = [...cmds].filter((c) => guardCheck(c)).map((c) => `${guardCheck(c)}: ${c.slice(0, 120)}`)
+  check(cmds.size > 100 && !refused.length, `all ${cmds.size} commands in the prompts pass the guard${refused.length ? ` — refused: ${refused.join(' | ')}` : ''}`)
+}
 
 let threw = false
 try { await sim('an unknown stage', { stage: 'deploy' }) } catch (e) { threw = /unknown stage "deploy"/.test(e.message) }

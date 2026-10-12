@@ -82,7 +82,7 @@ Then start a new Claude Code chat.
 mkdir -p ~/.gradle && echo "org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m" >> ~/.gradle/gradle.properties
 ```
 
-**Android emulator won't boot / tests "Android could not be tested":** your CPU's virtualization (Intel VT-x / AMD-V) is off in the BIOS, or (Linux) your user isn't in the `kvm` group yet (`sudo usermod -aG kvm "$USER"`, then log out and back in). The run still maps the app and runs widget tests without it.
+**Android emulator won't boot / the report says "Android — in the app, not tested":** your CPU's virtualization (Intel VT-x / AMD-V) is off in the BIOS, or (Linux) your user isn't in the `kvm` group yet (`sudo usermod -aG kvm "$USER"`, then log out and back in). The run still maps the app and runs widget tests without it.
 
 ## What the run handles by itself
 
@@ -92,7 +92,8 @@ mkdir -p ~/.gradle && echo "org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m"
 - **Stale lock files** (git, Flutter, CocoaPods, Gradle) are removed.
 - **A failed build** is retried once after `flutter clean`, `flutter pub get`, `pod install --repo-update`, `./gradlew --stop`. If one platform still fails, the run continues on the other platform.
 - **A missing tool, not a missing capability**, is installed on the spot and the step is retried once — never a reason to stop or wait for you to do it: `pod` not found → `gem install cocoapods --user-install` (no sudo); an unaccepted Android SDK license → `sdkmanager --licenses` with every prompt auto-answered; a missing system image, platform or build-tools package → `sdkmanager --install`.
-- **No Xcode / not macOS:** only Android is tested — Xcode itself needs the App Store and a human signed in, so it's the one tool this can't install for you. **No Android SDK at all** (the `android` folder/command-line tools aren't there to begin with): only iOS is tested — this plugin fills in missing *pieces* of an existing SDK, not a whole SDK from nothing.
+- **Only the platforms the app has:** no `ios/` project → iOS is not built or tested and the report shows it as "not applicable"; the same for no `android/` project. Neither is ever reported as a problem.
+- **No Xcode / not macOS:** iOS is not tested on this computer, and the report says so as a setup limit, not a problem in the app — Xcode itself needs the App Store and a human signed in, so it's the one tool this can't install for you. **No Android SDK at all** (the `android` folder/command-line tools aren't there to begin with): only iOS is tested — this plugin fills in missing *pieces* of an existing SDK, not a whole SDK from nothing.
 - **Low memory:** the emulator starts only when at least 4096 MB is free on Linux (2048 MB on macOS and Windows) after the plugin stops its own devices and Gradle daemons; otherwise Android is skipped and the report says why. The emulator is limited to 2 GB and 2 cores (software rendering on Linux), Gradle and Kotlin to 2 GB and 1.5 GB for the run's builds, and the number of tests running at once follows the measured free memory.
 - **Commands that can crash the computer** — `sudo`, `kill`/`pkill`/`killall`/`taskkill`, `reboot`/`shutdown`, `systemctl`, `swapoff`, `sysctl -w`, `/proc` writes and the like — are refused by the plugin's guard hook in every Claude Code session of that app, on macOS, Linux and Windows.
 

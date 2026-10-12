@@ -19,7 +19,7 @@ const useSwift = () => process.platform === 'darwin' && process.env.APP_FACTORY_
 export function binary() {
   const h = crypto.createHash('md5').update(fs.readFileSync(SRC)).digest('hex').slice(0, 12)
   const bin = path.join(process.env.APP_FACTORY_HOME || path.join(os.homedir(), '.app-factory'), 'bin', `screen-diff-${h}`)
-  if (!fs.existsSync(bin)) { fs.mkdirSync(path.dirname(bin), { recursive: true }); execFileSync('swiftc', ['-O', SRC, '-o', bin], { stdio: ['ignore', 'ignore', 'inherit'] }) }
+  if (!fs.existsSync(bin)) { fs.mkdirSync(path.dirname(bin), { recursive: true }); execFileSync('swiftc', ['-O', SRC, '-o', bin], { stdio: ['ignore', 'ignore', 'inherit'], timeout: 300000 }) }
   return bin
 }
 export function diff(ref, app, out, masks = []) {
