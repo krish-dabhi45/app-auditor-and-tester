@@ -8,7 +8,7 @@ const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
 
 const st = (b = 0, p = 0) => ({ blocking: b, pendingDevice: p })
 const BR = (n) => Array.from({ length: n }, (_, i) => ({ name: `b${i + 1}`, nodes: [`N${i + 1}`] }))
-const SETUP = { ready: true, reason: '', projectDir: '/p/app', iosHost: true, iosProject: true, androidSdk: true, hostOs: 'darwin', bundleId: 'com.x.app', applicationId: 'com.x.app', iosExecutable: 'Runner', baseline: 'analyze 2 issue(s); own tests 5 passed, 0 failed', baselineCommit: 'b0a5e11', iosApp: 'build/ios/iphonesimulator/My App.app', android: true, landscape: false, tablets: false }
+const SETUP = { ready: true, reason: '', projectDir: '/p/app', iosHost: true, iosProject: true, androidSdk: true, hostOs: 'darwin', bundleId: 'com.x.app', applicationId: 'com.x.app', iosExecutable: 'Runner', baseline: 'analyze 2 issue(s); own tests 5 passed, 0 failed', baselineCommit: 'b0a5e11', iosApp: 'build/ios/iphonesimulator/My App.app', android: true, landscape: false }
 // what `audit check` hands the fix stage
 const FIX_SETUP = { ...SETUP, iosBase: 'IB', androidBase: 'AB', baselineDevices: ['ios-17', 'ios-se', 'ios-pro-max'], branches: BR(2), blocked: [] }
 async function sim(name, args, over = {}) {
@@ -309,6 +309,12 @@ check(/--kind layout --os ios --impact/.test(x.prompts['consistency ios-17']) &&
   const refused = [...cmds].filter((c) => guardCheck(c)).map((c) => `${guardCheck(c)}: ${c.slice(0, 120)}`)
   check(cmds.size > 100 && !refused.length, `all ${cmds.size} commands in the prompts pass the guard${refused.length ? ` — refused: ${refused.join(' | ')}` : ''}`)
 }
+
+// tablets/iPad: never inferred from the project, only from an explicit {"tablets":true} at the start
+x = await sim('audit: an app that declares TARGETED_DEVICE_FAMILY 2 is still phones only by default', undefined)
+check(!/\+ tabletCases/.test(x.prompts['write b1']) && !/tablet sizes/.test(x.prompts['audit report + close']), 'no {"tablets":true}: tablet sizes are never tested, whatever the project declares')
+x = await sim('audit: {"tablets":true} turns tablet sizes on', { tablets: true })
+check(/\+ tabletCases/.test(x.prompts['write b1']) && /tablet sizes \(744, 800 and 1376 points wide\)/.test(x.prompts['audit report + close']), 'an explicit {"tablets":true} is the only way tablet sizes run')
 
 let threw = false
 try { await sim('an unknown stage', { stage: 'deploy' }) } catch (e) { threw = /unknown stage "deploy"/.test(e.message) }

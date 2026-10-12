@@ -52,6 +52,7 @@ Watch it run: `.pipeline/PROGRESS.md` (current step), `.pipeline/TREE.md` (scree
 | Resume a stopped run | `resume the app-auditor-and-tester run` |
 | Start the fix stage (same as `continue`) | `/app-auditor-and-tester:test-app fix` |
 | Change the number of fix rounds (default 3) | `/app-auditor-and-tester:test-app {"maxTestRounds":3}` |
+| Test the tablet/iPad sizes too — **off by default**, even if the project could support one; turn it on only when the team actually builds for tablet/iPad | `/app-auditor-and-tester:test-app {"tablets":true}` |
 | Give every agent a note | `/app-auditor-and-tester:test-app focus on the checkout screens` |
 
 Don't say `continue` to resume a stopped run — `continue` starts the fix stage.
