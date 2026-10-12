@@ -734,20 +734,27 @@ export function auditReportMd(s) {
   const fixStage = ri.stage === 'fix' // set by the fix stage's setup; an audit can also close a finding as not a defect
   const state = (f) => (f.status === 'resolved' ? (f.noFix ? 'not a defect' : 'fixed') : f.status === 'blocked' ? 'blocked' : f.pending ? 'fixed, waiting for its device check' : 'open')
   const evidence = (f) => { const e = (f.text.match(/Evidence:\s*([^]*?)(?:$|\s+(?:Expected|Observed|Steps):)/) || [])[1]; return (e || (f.test ? `test \`${f.test}\`` : '—')).trim().replace(/\|/g, '\\|') }
-  const tests = Object.values(s.tests || {}).filter((t) => !t.gone), ran = tests.filter((t) => Object.keys(t.results || {}).length)
+  const tests = Object.values(s.tests || {}).filter((t) => !t.gone).sort((x, y) => nodeNum(x.id) - nodeNum(y.id)), ran = tests.filter((t) => Object.keys(t.results || {}).length)
   const failing = ran.filter((t) => Object.values(t.results).some((r) => r.status === 'failed'))
   const blocked = s.features.filter((f) => f.status === 'blocked'), seen = nodes.filter((n) => n.seen), missed = nodes.filter((n) => n.missed)
   const deviceOnly = tests.filter((t) => t.skip)
   const top = [...by('critical'), ...by('major')]
   const row = (f) => `| ${f.id} | ${f.severity} | ${node(f.feature)} | ${(f.impact || cap(f.text, 160)).replace(/\|/g, '\\|')} | ${KIND_NAMES[f.kind] || f.kind || '—'} | ${evidence(f)}${fixStage ? ` | ${state(f)}` : ''} |`
   const kinds = [...new Set(fs0.map((f) => f.kind || 'other'))]
+  // one area per branch (the groups this app's screens are split into) — nodes, device coverage, open findings: so this
+  // report alone says where the app was mapped and what still has no coverage, with no need to open TREE.md for it
+  const areas = Object.entries(s.groups || {}).map(([g, ids]) => {
+    const ns = ids.map((id) => s.tree.nodes[id]).filter(Boolean)
+    return `| ${g} | ${ns.length} | ${ns.filter((n) => n.seen).length} | ${fs0.filter((f) => ids.includes(f.feature) && f.status === 'open').length} | ${ns.filter((n) => s.features.find((x) => x.id === n.id)?.status === 'blocked').length} |`
+  })
+  const testCell = (r) => (!r ? '—' : `${{ passed: '✅', failed: '❌', skipped: '⏭', 'not finished': '⏳' }[r.status] || '?'} ${Object.values(r.runs).filter((x) => x === 'passed').length}/${Object.keys(r.runs).length}`)
   return [
     `# App audit — ${s.tree?.app || 'app'}`,
     '',
     `${fixStage ? 'Audit, then fixed: the problems below were found on the code at the audit, then fixed on the branch `app-auditor-and-tester` — each one\'s status, cause and fix are listed.' : 'Audit only: nothing in the app was changed. The problems below are what the app does now; fixing them is a separate, later step.'} Report generated from the run's records${s.audit ? ` — audited code: commit ${String(s.audit.commit).slice(0, 7)}, ${String(s.audit.at).slice(0, 16).replace('T', ' ')}` : ''}. Updated on every step.`,
     '',
     '## 1. Summary',
-    `- **What was audited:** ${nodes.length} screens, tabs, dialogs and states in ${Object.keys(s.groups || {}).length} area${Object.keys(s.groups || {}).length === 1 ? '' : 's'} of the app; opened on a device: ${seen.length} of ${nodes.length}${missed.length ? `; could not be reached: ${missed.length}` : ''}${blocked.length ? `; could not be tested: ${blocked.length}` : ''} (section 6).`,
+    `- **What was audited:** ${nodes.length} screens, tabs, dialogs and states in ${Object.keys(s.groups || {}).length} area${Object.keys(s.groups || {}).length === 1 ? '' : 's'} of the app; opened on a device: ${seen.length} of ${nodes.length}${missed.length ? `; could not be reached: ${missed.length}` : ''}${blocked.length ? `; could not be tested: ${blocked.length}` : ''} (section 8).`,
     `- **Devices:** ${m.devices || '—'}.`,
     `- **Tests:** ${tests.length} automated test cases written for this audit; ${ran.length} run, ${failing.length} failing (every test case, its result on each device, and the problem it found: TESTCASES.md).`,
     `- **Problems found:** ${fs0.length} — **${by('critical').length} critical**, **${by('major').length} major**, ${by('minor').length} minor.${fixStage ? ` After the fix stage: ${fs0.filter((f) => state(f) === 'fixed').length} fixed, ${fs0.filter((f) => state(f) === 'fixed, waiting for its device check').length} waiting for a device check, ${fs0.filter((f) => state(f) === 'open').length} open, ${fs0.filter((f) => f.status === 'blocked').length} blocked.` : ''}`,
@@ -766,12 +773,22 @@ export function auditReportMd(s) {
     '## 4. Every problem, screen by screen',
     ...nodes.flatMap((n) => { const list = fs0.filter((f) => f.feature === n.id); return list.length ? [`### ${n.title} (${n.id})`, ...list.map((f) => `- **${f.id}** · ${f.severity} · ${KIND_NAMES[f.kind] || f.kind || '—'}${fixStage ? ` · ${state(f)}` : ''} — ${(f.impact ? `${f.impact} — ` : '')}${cap(f.text, 600)}`), ''] : [] }),
     ...(fs0.some((f) => !s.tree?.nodes?.[f.feature]) ? ['### The whole app', ...fs0.filter((f) => !s.tree?.nodes?.[f.feature]).map((f) => `- **${f.id}** · ${f.severity} · ${KIND_NAMES[f.kind] || f.kind || '—'}${fixStage ? ` · ${state(f)}` : ''} — ${(f.impact ? `${f.impact} — ` : '')}${cap(f.text, 600)}`), ''] : []),
-    '## 5. What was tested',
-    `${m.scenarios || '—'}`,
+    '## 5. The app\'s structure — where it was mapped, and how much of it was checked',
+    '| Area | Screens/states | Seen on a device | Open findings | Blocked |', '|---|---|---|---|---|',
+    ...areas,
+    `${nodes.length} screen/tab/dialog/state node(s) in total, ${Object.keys(s.groups || {}).length} area(s); ${seen.length} seen on a device, ${missed.length} not reached, ${blocked.length} blocked (section 8 says why).`,
+    '',
+    '## 6. Test cases',
+    tests.length ? `| ID | Test | Kind | Screens | ${ON_KEYS.join(' | ')} | Finding(s) |` : 'None written.',
+    ...(tests.length ? [`|---|---|---|---|${ON_KEYS.map(() => '---').join('|')}|---|`,
+      ...tests.map((t) => `| ${t.id} | ${t.name.replace(/\|/g, '\\|')}${t.skip ? ' (device-only)' : ''} | ${t.kind} | ${t.nodes.join(' ') || '—'} | ${ON_KEYS.map((k) => testCell(t.results[k])).join(' | ')} | ${fs0.filter((f) => testOf(tests, f.test) === t).map((f) => f.id).join(' ') || '—'} |`)] : []),
     '',
     `Test cases by kind: ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${tests.filter((t) => t.kind === k).length}`).join(', ')}.`,
     '',
-    '## 6. Not tested, and why',
+    '## 7. What was tested',
+    `${m.scenarios || '—'}`,
+    '',
+    '## 8. Not tested, and why',
     ...(ri.skipped || []).map((x) => `- ${x}`),
     ...(ri.fixSkipped || []).map((x) => `- Fix stage — ${x}`),
     ...blocked.map((f) => `- ${node(f.id)} — needs ${String(f.blocked).replace(/^needs\s+/i, '')}; the run has no way to get it, so it is not tested.`),
@@ -780,12 +797,12 @@ export function auditReportMd(s) {
     ...(deviceOnly.length ? [`- Checked on the devices only — not in the fast size tests, which cannot start them without a real backend or native SDK: ${[...new Set(deviceOnly.flatMap((t) => t.nodes))].map(node).join(', ')}.`] : []),
     '- Whether the app\'s own rules are right (prices, calculations, business logic) is not judged: the app has no written specification, so only what the app shows to contradict itself, crashes, lost data, broken navigation and layout problems count (rule E1).',
     '',
-    ...(fixStage ? ['## 7. After the fix stage — how each problem was fixed',
+    ...(fixStage ? ['## 9. After the fix stage — how each problem was fixed',
       ...fs0.filter((f) => f.fix || f.status !== 'open').map((f) => `- **${f.id}** (${state(f)})${f.fix ? ` — cause: ${f.fix.cause}; fix: ${f.fix.change}${f.fix.commit ? ` (commit ${f.fix.commit})` : ''}; proof: ${f.fix.test ? `the test \`${f.fix.test}\` failed before and passes now` : f.fix.evidence}` : f.noFix ? ` — ${f.noFix}` : f.status === 'blocked' ? ` — ${f.note}` : ''}`),
       '', `Still open: ${fs0.filter((f) => state(f) === 'open').map((f) => f.id).join(', ') || 'none'}. A screen a fix changed that no longer matches its audit screenshot is a finding of kind "${KIND_NAMES.layout}" starting with R13 in the list above.`, ''] : []),
-    '## Appendix — where the evidence is',
+    '## Appendix — raw evidence files (everything above is already in this report; these are the underlying screenshots and source locations, for whoever fixes the code)',
     '- Screenshots: `.pipeline/baseline/` (each screen at the audit, per device) and `.pipeline/screenshots/` (problems, comparisons).',
-    '- Every test case with its file, line and result per device: `.pipeline/TESTCASES.md`. The app\'s tree: `.pipeline/TREE.md`.',
+    '- Every test case\'s exact file and line, and the full tree with how each screen is reached: `.pipeline/TESTCASES.md`, `.pipeline/TREE.md`.',
     `- Baseline at the start: ${ri.baseline || '—'}.`,
     ...(ri.stashed ? [`- Your uncommitted changes at the start were set aside so the audit could run on the committed code, not deleted: ${ri.stashed}`] : []),
     ...(ri.fixStashed ? [`- Uncommitted changes at the start of the fix stage were set aside, not deleted: ${ri.fixStashed}`] : []),
@@ -1630,15 +1647,20 @@ function selftest() {
   assert.match(ar(), /^# App audit — demo\n\nAudit only: nothing in the app was changed\./)
   assert.match(ar(), /\*\*Problems found:\*\* \d+ — \*\*1 critical\*\*/)
   assert.match(ar(), new RegExp(`\\| ${rx} \\| critical \\| Items \\(N2\\) \\| the app closes when the user opens the item list offline \\| Crashes and errors \\| \\.pipeline/screenshots/offline\\.png \\|`))
-  assert.match(ar(), /## 6\. Not tested, and why[\s\S]*N5|## 6\. Not tested, and why[\s\S]*whether the app's own rules|## 6\. Not tested, and why/i)
+  assert.match(ar(), /## 8\. Not tested, and why[\s\S]*N5|## 8\. Not tested, and why[\s\S]*whether the app's own rules|## 8\. Not tested, and why/i)
   assert.match(ar(), /- \*\*Devices:\*\* iPhone 17, iPhone SE, Android af-standard\./)
+  // the report is self-contained: an area-by-area coverage table and the full test-case table are in it, not only in TREE.md/TESTCASES.md
+  assert.match(ar(), /## 5\. The app's structure[^\n]*\n\| Area \| Screens\/states \| Seen on a device \| Open findings \| Blocked \|\n\|---\|---\|---\|---\|---\|\n\| home \| 1 \| 1 \| 0 \| 0 \|\n\| items \| 4 \| 0 \| 1 \| 0 \|\n\| settings \| 2 \| 0 \| 0 \| 1 \|/)
+  assert.match(ar(), /## 6\. Test cases\n\| ID \| Test \| Kind \| Screens \| widget \| ios-se \| ios-17 \| ios-pro-max \| android \| Finding\(s\) \|/)
+  assert.match(ar(), /\| T1 \| N3 Item detail fits \$\{c\.name\} \| size matrix \(widget\) \| N3 \| ❌ 2\/3 \| — \| — \| — \| — \| X1 \|/)
+  assert.ok(!/TESTCASES\.md\b.*\n.*## 1/.test(ar()), 'the appendix is the only place TESTCASES.md/TREE.md are named — never load-bearing earlier in the report')
   const rif3 = path.join(pa, 'ri3.json'); fs.writeFileSync(rif3, JSON.stringify({ skipped: ['iOS: the app did not build for iOS (finding X9), so nothing ran on an iPhone'], stashed: 'git stash "app-auditor-and-tester: before the audit" on branch main — restore with: git switch main && git stash pop' }))
   run(['runinfo', 'set', rif3]); fs.rmSync(rif3)
-  assert.match(ar(), /## 6\. Not tested, and why\n- iOS: the app did not build for iOS/)
+  assert.match(ar(), /## 8\. Not tested, and why\n- iOS: the app did not build for iOS/)
   assert.match(ar(), /set aside so the audit could run on the committed code, not deleted: git stash .* git switch main && git stash pop/)
   const rif2 = path.join(pa, 'ri2.json'); fs.writeFileSync(rif2, JSON.stringify({ stage: 'fix' })); run(['runinfo', 'set', rif2]); fs.rmSync(rif2)
   assert.match(ar(), /^# App audit — demo\n\nAudit, then fixed:/)
-  assert.match(ar(), /## 7\. After the fix stage — how each problem was fixed/)
+  assert.match(ar(), /## 9\. After the fix stage — how each problem was fixed/)
   ga('git -c user.email=t@t -c user.name=t commit -q --allow-empty -m "a fix"')
   assert.equal(JSON.parse(run(['audit', 'check'])).stage, 'fix', 'a stopped fix stage continues on its own commits')
   ga('git reset -q --hard HEAD~1')
