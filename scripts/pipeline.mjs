@@ -4,9 +4,14 @@
 // or contract: the "features" are the nodes of its tree (N1, N2, … — screens, tabs, dialogs, sheets), the "groups" are
 // the tree's branches, and each branch owns the lib/ files it uses.
 // The run
-//   init | claim | release   — the state, and one run per project at a time. The run lock and the device lock record the
-//                              Claude Code process that took them: a lock whose process has exited is taken over (and
-//                              logged); a live holder is never overridden
+//   init | claim | release   — the state, and one run per project at a time. init decides on its own, from the recorded
+//                              baseline commit and the code now, whether a dead attempt here is still usable (code
+//                              unchanged, no finished audit recorded — kept as is) or stale (a finished audit, or the
+//                              code moved on, or uncommitted changes, or no baseline at all — cleared: its own worktrees,
+//                              qa-r*/fix-r*-lane* branches, and everything else in .pipeline/, never app-auditor-and-tester
+//                              itself or a user's branch). The run lock and the device lock record the Claude Code
+//                              process that took them: a lock whose process has exited is taken over (and logged); a
+//                              live holder is never overridden
 //   timing start <stage> | timing pause <reason> | timing end [note] | timing — the run's timeline and per-phase time
 //   log <phase> <text...> | handoff <phase> <text...> | brief [phase] [lane1|lane2|lane3] | status | report <cleanup|run> <text...>
 //   stop <project> [--run <workflow run id>] [--sdk <dir>] | resume <project> — stop a run in the middle, keeping all work; take it back
@@ -290,6 +295,41 @@ function resumeRun(a) {
   ;(s.timing ||= []).push({ event: 'resume', at: now(), note: 'after a stop' })
   save(s)
   return `resumed: run lock taken${held ? ', devices claimed' : ''}${run0 ? `; relaunch workflow run ${run0}` : ''}`
+}
+
+// Starting a run: decide whether a previous attempt's leftover state is worth continuing, or is stale debris to clear.
+// Usable only when nothing has changed since it started: no finished audit recorded (s.audit — that is completed work,
+// not something a fresh run continues) and the code is exactly the commit (s.baseline) that attempt began from, with
+// nothing uncommitted. Anything else — a finished audit, a moved-on or dirty tree, or no baseline at all (an older
+// plugin version, or a crash before one was recorded) — is cleared: this attempt's own git worktrees and stray runner
+// (qa-r*) / fixer (fix-r*-lane*) branches, and everything in .pipeline/ except the write lock this call holds.
+// Never touches app-auditor-and-tester itself, a user's branch, or another project's worktrees/branches.
+function initCmd() {
+  fs.mkdirSync(dir(), { recursive: true })
+  const root = path.dirname(dir()) // init takes no project path — run from the project, as the workflow always does
+  const head = run1('git', ['-C', root, 'rev-parse', 'HEAD']).trim() || null // null: no commit yet — nothing to compare
+  if (!fs.existsSync(file())) { save({ createdAt: now(), features: [], findings: [], handoffs: [], baseline: head }); return 'ok: new run' }
+  const prev = load()
+  const dirty = head && run1('git', ['-C', root, 'status', '--porcelain', '--', '.', ':!.pipeline']).trim()
+  if (!prev.audit && prev.baseline && head && prev.baseline === head && !dirty)
+    return `continuing: a previous unfinished attempt at ${head.slice(0, 7)} — the code is unchanged, so its work is kept (${(prev.findings || []).length} finding(s), ${(prev.handoffs || []).length} handoff(s))`
+  const why = prev.audit ? `a previous audit already finished here (commit ${(prev.audit.commit || '?').slice(0, 7)})`
+    : !prev.baseline ? 'no usable baseline was recorded for the previous attempt'
+    : dirty ? 'there are uncommitted changes since the previous attempt'
+    : `the code has changed since the previous attempt (was ${prev.baseline.slice(0, 7)}, now ${head ? head.slice(0, 7) : 'no commit'})`
+  let removed = 0
+  if (head) {
+    const real = fs.realpathSync(root), fwd = (x) => x.replace(/\\/g, '/')
+    for (const w of gitQuiet(root, 'worktree', 'list', '--porcelain').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9)))
+      if (fwd(w).startsWith(`${fwd(real)}.worktrees/`) || fwd(w).startsWith(`${fwd(root)}.worktrees/`)) { gitQuiet(root, 'worktree', 'remove', '--force', w); fs.rmSync(w, { recursive: true, force: true }); removed++ }
+    gitQuiet(root, 'worktree', 'prune')
+    for (const b of [...gitQuiet(root, 'branch', '--list', 'qa-r*'), ...gitQuiet(root, 'branch', '--list', 'fix-r*')].map((l) => l.replace(/^[*+ ]+/, '').trim()))
+      if (/^qa-r\d+-\d+$/.test(b) || /^fix-r\d+-lane\d+$/.test(b)) { gitQuiet(root, 'branch', '-D', b); removed++ }
+  }
+  fs.rmSync(`${root}.worktrees`, { recursive: true, force: true })
+  for (const e of fs.readdirSync(dir())) if (e !== 'WRITE.lock') { fs.rmSync(path.join(dir(), e), { recursive: true, force: true }); removed++ }
+  save({ createdAt: now(), features: [], findings: [], handoffs: [], baseline: head })
+  return `reset: ${why} — not continued; cleared ${removed} leftover file/worktree/branch; starting fresh`
 }
 
 // End-of-run cleanup. Deletes only what this list names; everything else stays.
@@ -1052,12 +1092,7 @@ function run([cmd, ...a]) {
   if (cmd === 'freemem') return String(freeMB())
   // free disk space in GB where the project is (df's flags differ between systems; Windows has none)
   if (cmd === 'freedisk') { const st = fs.statfsSync(path.resolve(a[0] || '.')); return String(Math.floor((st.bavail * st.bsize) / 1073741824)) }
-  if (cmd === 'init') {
-    fs.mkdirSync(dir(), { recursive: true })
-    if (fs.existsSync(file())) return 'already initialised'
-    save({ createdAt: now(), features: [], findings: [], handoffs: [] })
-    return 'ok'
-  }
+  if (cmd === 'init') return initCmd()
   const s = load()
   if (cmd === 'tree') return treeCmd(s, a)
   if (cmd === 'node') return nodeCmd(s, a)
@@ -1282,8 +1317,44 @@ function run([cmd, ...a]) {
 
 function selftest() {
   process.env.PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-'))
-  assert.equal(run(['init', 'PRD.md']), 'ok')
-  assert.equal(run(['init', 'PRD.md']), 'already initialised')
+  assert.equal(run(['init', 'PRD.md']), 'ok: new run')
+  assert.match(run(['init', 'PRD.md']), /^reset: no usable baseline was recorded for the previous attempt — not continued; cleared \d+ leftover file\/worktree\/branch; starting fresh$/, 'an older plugin version left no baseline to check — never trusted, always cleared')
+
+  // init: a dead attempt is continued only when nothing changed since it started; otherwise it (and its debris) is cleared
+  {
+    const save0 = process.env.PIPELINE_DIR
+    const pi = fs.mkdtempSync(path.join(os.tmpdir(), 'init-'))
+    const gi = (c) => execSync(c, { cwd: pi, stdio: 'ignore' })
+    process.env.PIPELINE_DIR = path.join(pi, '.pipeline')
+    gi('git init -q -b main'); fs.writeFileSync(path.join(pi, 'a.txt'), 'x'); gi('git add -A && git -c user.email=t@t -c user.name=t commit -qm base')
+    const head1 = execSync('git rev-parse HEAD', { cwd: pi, encoding: 'utf8' }).trim()
+    assert.equal(run(['init']), 'ok: new run')
+    run(['finding', 'add', 'N1', 'minor', '--kind', 'other', 'left over from a dead run'])
+    gi('git switch -q -c app-auditor-and-tester')
+    gi(`git worktree add -q "${pi}.worktrees/r1" -b qa-r1-1`)
+    assert.equal(run(['init']), `continuing: a previous unfinished attempt at ${head1.slice(0, 7)} — the code is unchanged, so its work is kept (1 finding(s), 0 handoff(s))`, 'the same code as the dead attempt left it: continue, findings and all')
+    assert.equal(load().findings.length, 1, 'continuing changes nothing')
+    assert.ok(fs.existsSync(`${pi}.worktrees/r1`), 'continuing touches no worktree')
+
+    fs.writeFileSync(path.join(pi, 'a.txt'), 'y'); gi('git add -A && git -c user.email=t@t -c user.name=t commit -qm change')
+    const head2 = execSync('git rev-parse HEAD', { cwd: pi, encoding: 'utf8' }).trim()
+    assert.match(run(['init']), new RegExp(`^reset: the code has changed since the previous attempt \\(was ${head1.slice(0, 7)}, now ${head2.slice(0, 7)}\\) — not continued; cleared \\d+ leftover file/worktree/branch; starting fresh$`), 'the code moved on: the dead attempt no longer describes it')
+    assert.equal(load().findings.length, 0, 'a stale attempt is cleared, not continued')
+    assert.ok(!fs.existsSync(`${pi}.worktrees/r1`), 'its leftover worktree is removed')
+    assert.equal(execSync("git branch --list 'qa-r*'", { cwd: pi, encoding: 'utf8' }).trim(), '', 'its leftover branch is removed')
+    assert.ok(execSync('git branch --list app-auditor-and-tester', { cwd: pi, encoding: 'utf8' }).trim(), 'the audit branch itself is never touched')
+
+    run(['audit', 'done'])
+    assert.match(run(['init']), /^reset: a previous audit already finished here \(commit [0-9a-f]{7}\) — not continued/, 'a finished audit is not "intermediate" — redoing the audit starts clean, never mixing in its old findings')
+
+    fs.writeFileSync(path.join(pi, 'a.txt'), 'z'); gi('git add -A && git -c user.email=t@t -c user.name=t commit -qm dirty')
+    gi(`git worktree add -q "${pi}.worktrees/r2" -b fix-r1-lane2`)
+    fs.writeFileSync(path.join(pi, 'b.txt'), 'uncommitted')
+    assert.match(run(['init']), /^reset: there are uncommitted changes since the previous attempt/, 'uncommitted changes since the dead attempt: never trusted as unchanged')
+    assert.ok(!fs.existsSync(`${pi}.worktrees/r2`), 'a fixer worktree left by a dead run is removed too')
+    process.env.PIPELINE_DIR = save0
+  }
+
   run(['feature', 'N1', 'failing', 'bill', '100', 'totals'])
   const id = run(['finding', 'add', 'N1', 'major', '--kind', 'layout', '--impact', 'the user sees part of the screen cut off', 'rounding', 'wrong'])
   assert.equal(id, 'X1')
