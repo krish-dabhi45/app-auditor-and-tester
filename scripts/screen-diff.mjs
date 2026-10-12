@@ -24,7 +24,7 @@ export function binary() {
 }
 export function diff(ref, app, out, masks = []) {
   if (!useSwift()) return diffNode(ref, app, out, masks)
-  const r = spawnSync(binary(), [ref, app, out, ...(masks.length ? ['--mask', ...masks] : [])], { encoding: 'utf8' })
+  const r = spawnSync(binary(), [ref, app, out, ...(masks.length ? ['--mask', ...masks] : [])], { encoding: 'utf8', timeout: 120000 })
   if (r.status === 1) throw new Error(r.stderr.trim())
   return JSON.parse(r.stdout)
 }

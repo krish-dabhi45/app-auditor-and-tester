@@ -42,6 +42,9 @@
 //   unblock [--root <dir>] [--flutter <flutter>] — removes the lock files that make git or flutter wait (stale index.lock,
 //                              flutter's startup lockfile) and prunes worktrees whose folder is gone: never waited for
 //   host | freemem | freedisk [<dir>] — iOS available here; memory the devices can use (MB); free disk (GB)
+//   make-room [--root <app>] [--gradle-only] [--need <MB>] [--sdk <dir>] [--java <dir>] — frees memory the plugin's way only,
+//                              while this project holds the device lock: its own booted devices and the app's Gradle daemons;
+//                              prints free memory before/after; --need: fails when less is free
 //   stale <log> [--minutes 10] [--device <id> --platform ios|android --app <id> --sdk <dir>] — a device test run: finished, running or stalled
 //   probe <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>] — by hand: device up, app running, a hash of the screen
 //   app-restart <udid|serial> --platform ios|android --app <id> [--sdk <dir>] — stuck, first: stops that device's flutter processes and the app
@@ -219,7 +222,11 @@ function devices([sub, project]) {
 const git = (root, ...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 256e6 }).split('\n').map((l) => l.replace(/\r$/, '')).filter(Boolean)
 const gitQuiet = (root, ...args) => { try { return git(root, ...args) } catch { return [] } }
 const MAC = process.platform === 'darwin'
-const run1 = (cmd, args, opts = {}) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], ...opts }) } catch { return '' } }
+// every helper command is killed after 120 s (a wedged adb server or simctl would otherwise hang the run); a caller may pass its own
+const run1 = (cmd, args, opts = {}) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 120000, ...opts }) } catch { return '' } }
+// The emulator's limits, whatever the AVD says: 2 GB of RAM and 2 cores. On Linux, software rendering: a host GPU driver
+// fault there can freeze the whole desktop (Windows resets a hung GPU driver itself; macOS renders through Metal).
+export const emulatorFlags = (platform = process.platform) => ['-memory', '2048', '-cores', '2', ...(platform === 'linux' ? ['-gpu', 'swiftshader'] : [])]
 // Android SDK tools: emulator and adb are .exe on Windows (found without the extension), avdmanager is a .bat
 const sdkTool = (sdk, t) => path.join(sdk, ...{ adb: ['platform-tools', 'adb'], emulator: ['emulator', 'emulator'], avdmanager: ['cmdline-tools', 'latest', 'bin', process.platform === 'win32' ? 'avdmanager.bat' : 'avdmanager'] }[t])
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -726,6 +733,7 @@ export function auditReportMd(s) {
     '',
     '## 6. Not tested, and why',
     ...(ri.skipped || []).map((x) => `- ${x}`),
+    ...(ri.fixSkipped || []).map((x) => `- Fix stage — ${x}`),
     ...blocked.map((f) => `- ${node(f.id)} — needs ${String(f.blocked).replace(/^needs\s+/i, '')}; the run has no way to get it, so it is not tested.`),
     ...(missed.length ? missed.map((n) => `- ${n.title} (${n.id}) — not reached on a device: ${n.missed.why}.`) : []),
     ...nodes.filter((n) => !n.seen && !n.missed && s.features.find((f) => f.id === n.id)?.status !== 'blocked').map((n) => { const ts = ran.filter((t) => t.nodes.includes(n.id)); return `- ${n.title} (${n.id}) — not opened on a device by an explorer; ${ts.length ? `its tests ran: ${ts.map((t) => t.id).join(', ')}` : 'and none of its tests ran'}.` }),
@@ -740,6 +748,7 @@ export function auditReportMd(s) {
     '- Every test case with its file, line and result per device: `.pipeline/TESTCASES.md`. The app\'s tree: `.pipeline/TREE.md`.',
     `- Baseline at the start: ${ri.baseline || '—'}.`,
     ...(ri.stashed ? [`- Your uncommitted changes at the start were set aside so the audit could run on the committed code, not deleted: ${ri.stashed}`] : []),
+    ...(ri.fixStashed ? [`- Uncommitted changes at the start of the fix stage were set aside, not deleted: ${ri.fixStashed}`] : []),
     '',
   ].join('\n')
 }
@@ -754,7 +763,7 @@ function probe(a) {
   if (up) {
     const tmp = path.join(os.tmpdir(), `probe-${process.pid}.png`)
     if (platform === 'ios') run1('xcrun', ['simctl', 'io', dev, 'screenshot', tmp])
-    else { try { fs.writeFileSync(tmp, execFileSync(sdkTool(sdk, 'adb'), ['-s', dev, 'exec-out', 'screencap', '-p'], { maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'ignore'] })) } catch { /* no screenshot */ } }
+    else { try { fs.writeFileSync(tmp, execFileSync(sdkTool(sdk, 'adb'), ['-s', dev, 'exec-out', 'screencap', '-p'], { maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000 })) } catch { /* no screenshot (a frozen device times out) */ } }
     if (fs.existsSync(tmp)) { screen = crypto.createHash('sha1').update(fs.readFileSync(tmp)).digest('hex').slice(0, 12); fs.rmSync(tmp) }
   }
   const state = up === false ? 'device down' : alive === false ? 'app not running' : 'up'
@@ -926,6 +935,28 @@ function freeMB() {
   if (process.platform === 'linux') { const m = fs.readFileSync('/proc/meminfo', 'utf8').match(/MemAvailable:\s+(\d+) kB/); if (m) return Math.round(+m[1] / 1024) }
   return Math.round(os.freemem() / 1048576)
 }
+// Frees memory the plugin's way only — its own booted devices (stopDevices: app-factory-* simulators, af-* emulators) and
+// the Gradle daemons an Android build left running (Flutter's template gives each up to 8 GB; the next build starts them
+// again) — and measures free memory before and after. Only while this project holds the shared device lock: the devices
+// and Gradle daemons are shared with other projects' runs. --gradle-only: the daemons, not the devices (after a build,
+// with the emulator up). --need <MB>: fails when less is free after it, and the caller then does not boot the device
+// (an emulator booted into too little memory makes the whole computer swap until it freezes).
+// ponytail: gradlew --stop stops every daemon of that Gradle version, also a build of another project outside a run.
+function makeRoom(a) {
+  const o = optOf(a), root = path.resolve(o('--root') || '.'), sdk = o('--sdk') || findTools().androidSdk, java = o('--java') || findTools().javaHome
+  const h = lockInfo(deviceLock()), mine = Boolean(h && h.project && path.resolve(h.project) === root)
+  const before = freeMB()
+  const lines = !mine ? [`devices and Gradle left alone — ${h ? `the device lock is held by ${h.project}` : 'this project does not hold the device lock'}`] : a.includes('--gradle-only') ? [] : stopDevices(sdk)
+  const gw = path.join(root, 'android', process.platform === 'win32' ? 'gradlew.bat' : 'gradlew')
+  if (mine && fs.existsSync(gw) && process.env.APP_FACTORY_NO_DEVICES !== '1') {
+    const out = run1(gw, ['--stop'], { cwd: path.dirname(gw), shell: process.platform === 'win32', env: { ...process.env, ...(java ? { JAVA_HOME: java } : {}) } })
+    lines.push(`Gradle: ${out.trim().split(/\r?\n/).pop() || 'gradlew --stop failed'}`)
+  }
+  const after = freeMB(), need = +(o('--need') || 0)
+  const text = `${lines.length ? lines.join('; ') : 'nothing of the plugin was running'}; free memory ${before} → ${after} MB (measured)`
+  if (need && after < need) throw new Error(`NOT ENOUGH MEMORY: ${text}, ${need} MB needed — do not start the device; record it and go on without it`)
+  return text
+}
 function deviceReset(a) {
   const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
   if (!dev || !platform) throw new Error('device-reset <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
@@ -945,7 +976,8 @@ function deviceReset(a) {
   run1(sdkTool(sdk, 'adb'), ['-s', dev, 'emu', 'kill'])
   for (let i = 0; i < 30 && run1(sdkTool(sdk, 'adb'), ['devices']).includes(dev); i++) sleepMs(1000)
   // the emulator is the one process allowed to keep running (a window, like the Simulator app)
-  spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, '-wipe-data', '-no-snapshot-load', '-no-audio'], { detached: true, stdio: 'ignore' }).unref()
+  makeRoom(['--sdk', sdk, '--gradle-only'])
+  spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, '-wipe-data', '-no-snapshot-load', '-no-audio', ...emulatorFlags()], { detached: true, stdio: 'ignore' }).unref()
   run1(sdkTool(sdk, 'adb'), ['wait-for-device'], { timeout: 180000 })
   let serial = ''
   for (let i = 0; i < 150 && !serial; i++) { sleepMs(2000); serial = run1(sdkTool(sdk, 'adb'), ['devices']).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd && run1(sdkTool(sdk, 'adb'), ['-s', x, 'shell', 'getprop', 'sys.boot_completed']).trim() === '1') || '' }
@@ -991,6 +1023,7 @@ function run([cmd, ...a]) {
   if (cmd === 'probe') return probe(a)
   if (cmd === 'app-restart') return appRestart(a)
   if (cmd === 'device-reset') return deviceReset(a)
+  if (cmd === 'make-room') return makeRoom(a)
   if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
   if (cmd === 'scope') return scope(a)
   if (cmd === 'devices') return devices(a)
@@ -1264,13 +1297,15 @@ function selftest() {
   const md = fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')
   assert.match(md, /\*\*build\*\* — running xcodebuild test/) // live activity reaches the human view
   assert.match(md, /1\/1 passing/)
+  process.env.APP_FACTORY_HOLDER = String(process.pid) // this Claude Code session — set, so the test does not depend on running under claude
   assert.equal(run(['claim']), 'claimed')
   assert.match(run(['claim']), /claimed — taken over from a run \(Claude Code process \d+, this session/) // an earlier run in this session ended without releasing
   process.env.APP_FACTORY_HOLDER = String(process.ppid) // another, live Claude Code session
   assert.throws(() => run(['claim']), /another run holds/) // a run of another session is never overridden…
   assert.throws(() => run(['release']), /held by another Claude Code session/) // …nor released by it
-  delete process.env.APP_FACTORY_HOLDER
+  process.env.APP_FACTORY_HOLDER = String(process.pid) // back to this session, which holds it
   run(['release'])
+  delete process.env.APP_FACTORY_HOLDER
   assert.equal(run(['claim']), 'claimed')
   assert.throws(() => run(['feature', 'N1', 'done']), /failing\|passing/)
   assert.throws(() => run(['finding', 'add', 'N1', 'huge', 'x']), /critical\|major\|minor/)
@@ -1718,6 +1753,12 @@ function selftest() {
   if (typeof path.matchesGlob === 'function') for (const g of pats) for (const f of files) assert.equal(globMatch(f, g), path.matchesGlob(f, g), `${f} ~ ${g}`)
   const host = JSON.parse(run(['host'])); assert.equal(host.os, process.platform); assert.equal(typeof host.ios, 'boolean')
   assert.ok(+run(['freemem']) > 0 && +run(['freedisk', os.tmpdir()]) >= 0)
+  // make-room: measures before/after; --need refuses when less is free, so the caller never boots into too little memory
+  assert.match(run(['make-room', '--root', os.tmpdir()]), /free memory \d+ → \d+ MB \(measured\)/)
+  assert.throws(() => run(['make-room', '--root', os.tmpdir(), '--need', '99999999']), /NOT ENOUGH MEMORY[^]*do not start the device/)
+  assert.deepEqual(emulatorFlags('linux'), ['-memory', '2048', '-cores', '2', '-gpu', 'swiftshader'])
+  assert.deepEqual(emulatorFlags('darwin'), ['-memory', '2048', '-cores', '2'])
+  assert.deepEqual(emulatorFlags('win32'), ['-memory', '2048', '-cores', '2'])
   return 'selftest ok'
 }
 
@@ -1725,7 +1766,7 @@ try {
   const argv = process.argv.slice(2)
   // Device commands never write state and can take minutes (device-reset waits for a boot): outside the write lock,
   // which other writers take over after 30 s.
-  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
+  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'make-room', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
 } catch (e) {
   console.error(`pipeline: ${e.message}`)
   process.exit(1)

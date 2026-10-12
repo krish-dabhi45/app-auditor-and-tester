@@ -28,7 +28,10 @@ export function find(env = process.env, platform = process.platform, arch = proc
   const exists = (p) => p && fs.existsSync(p)
   const sdkDefault = { darwin: path.join(home, 'Library', 'Android', 'sdk'), linux: path.join(home, 'Android', 'Sdk'), win32: path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Android', 'Sdk') }[platform]
   const sdk = [env.ANDROID_HOME, env.ANDROID_SDK_ROOT, sdkDefault].find(exists) || null
-  const java = [env.JAVA_HOME, platform === 'darwin' ? '/opt/homebrew/opt/openjdk@17' : null].find(exists) || null
+  // Linux/Windows: the JDK that `java` on PATH belongs to (Ubuntu: /usr/bin/java → /etc/alternatives/java →
+  // /usr/lib/jvm/java-17-openjdk-amd64/bin/java). Not on macOS, where /usr/bin/java is a stub with no JDK around it.
+  const javaOnPath = platform === 'darwin' ? null : (() => { const j = onPath('java', env, platform); return j ? path.dirname(path.dirname(j)) : null })()
+  const java = [env.JAVA_HOME, platform === 'darwin' ? '/opt/homebrew/opt/openjdk@17' : null, javaOnPath].find(exists) || null
   return {
     root: fwd(ROOT),
     flutter: (() => { const f = onPath('flutter', env, platform); return f && fwd(f) })(),
@@ -62,6 +65,12 @@ function selftest() {
   assert.equal(path.basename(onPath('flutter', { PATH: tmp }, 'linux')), 'flutter')
   const f = find({ PATH: '', ANDROID_HOME: tmp }, 'linux', 'x64', tmp)
   assert.deepEqual([f.androidSdk, f.flutter, f.javaHome, f.androidImage.endsWith('x86_64')], [fwd(tmp), null, null, true])
+  // Linux: JAVA_HOME unset (Ubuntu's default) → the JDK behind `java` on PATH, through its symlinks
+  const jdk = path.join(tmp, 'jvm', 'java-17'), pathDir = path.join(tmp, 'usrbin')
+  fs.mkdirSync(path.join(jdk, 'bin'), { recursive: true }); fs.mkdirSync(pathDir); fs.writeFileSync(path.join(jdk, 'bin', 'java'), '#!/bin/sh')
+  fs.symlinkSync(path.join(jdk, 'bin', 'java'), path.join(pathDir, 'java'))
+  assert.equal(find({ PATH: pathDir }, 'linux', 'x64', tmp).javaHome, fwd(fs.realpathSync(jdk)))
+  assert.equal(find({ PATH: pathDir }, 'darwin', 'arm64', tmp).javaHome === fwd(fs.realpathSync(jdk)), false, 'macOS: never from PATH')
   return 'selftest ok'
 }
 

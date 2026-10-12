@@ -76,6 +76,7 @@ Short version: `<this folder>/install.sh <your Flutter app's folder>`. Then, in 
 | `scripts/simulate.mjs` | Runs the workflow with fake agents through 32 scenarios of both stages (80 checks) |
 | `scripts/screen-diff.mjs` (+ `.swift`, `png.mjs`) | The before/after screenshot comparison |
 | `scripts/firewall.mjs`, `scripts/redact.mjs` | The output-size and key-redaction hook: known API-key formats in tool output become ‹label› |
+| `scripts/guard.mjs` | The safety hook (before every Bash/PowerShell command): refuses commands that can crash, hang or power off the computer — `sudo`, `kill`/`pkill`/`killall`/`taskkill`, `reboot`/`shutdown`, `systemctl`/`launchctl`, `swapoff`, `sysctl -w`, writes to `/proc`/`/sys`, `memory_pressure`, `purge`, `simctl … all` — also inside `sh -c`, `$(…)` and `powershell -Command` |
 | `scripts/notify.mjs`, `hooks/hooks.json` | Desktop notification when Claude needs you or has finished |
 | `scripts/run-report.mjs`, `scripts/configure.mjs` | Run measurement; this machine's paths for the workflow |
 

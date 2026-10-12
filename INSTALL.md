@@ -90,6 +90,8 @@ mkdir -p ~/.gradle && echo "org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m"
 - **Stale lock files** (git, Flutter, CocoaPods, Gradle) are removed.
 - **A failed build** is retried once after `flutter clean`, `flutter pub get`, `pod install --repo-update`, `./gradlew --stop`. If one platform still fails, the run continues on the other platform.
 - **No Xcode / not macOS:** only Android is tested. **No Android SDK:** only iOS is tested.
+- **Low memory:** the emulator starts only when at least 4096 MB is free on Linux (2048 MB on macOS and Windows) after the plugin stops its own devices and Gradle daemons; otherwise Android is skipped and the report says why. The emulator is limited to 2 GB and 2 cores (software rendering on Linux), Gradle and Kotlin to 2 GB and 1.5 GB for the run's builds, and the number of tests running at once follows the measured free memory.
+- **Commands that can crash the computer** — `sudo`, `kill`/`pkill`/`killall`/`taskkill`, `reboot`/`shutdown`, `systemctl`, `swapoff`, `sysctl -w`, `/proc` writes and the like — are refused by the plugin's guard hook in every Claude Code session of that app, on macOS, Linux and Windows.
 
 ## Devices it uses
 
