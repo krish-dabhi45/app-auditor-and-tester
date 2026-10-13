@@ -156,6 +156,24 @@ const lock = () => path.join(dir(), 'RUN.lock')
 // what kind of problem a finding is — the audit report groups by it
 const FINDING_KINDS = ['layout', 'text', 'keyboard', 'tap-target', 'crash', 'navigation', 'data', 'backend', 'platform', 'permission', 'appearance', 'offline', 'hang', 'test', 'other']
 const OSES = ['ios', 'android', 'both']
+// The platforms the app ran on, on a simulator or emulator, in this run — from what the scripts saw, never an agent's
+// word: a device test result (results --on ios-…|android), a screen explored on a device (its baseline
+// <Nn>-<ios-…|android>.png), or probe finding the app running there. A problem is reported only for a platform in this set:
+// what no simulator or emulator showed is not claimed for it. The one exception is the app not building for a platform —
+// that is why it could not run there, so it is reported for it.
+export function ranOn(s) {
+  const r = new Set(Object.keys(s.ranOn || {}).filter((k) => k === 'ios' || k === 'android')), add = (k) => { if (/^ios/.test(k)) r.add('ios'); else if (k === 'android') r.add('android') }
+  for (const t of Object.values(s.tests || {})) for (const k of Object.keys(t.results || {})) add(k)
+  for (const n of Object.values(s.tree?.nodes || {})) { const m = String(n.seen?.shot || '').match(/-(ios-[\w-]+|android)\.png$/); if (m) add(m[1]) }
+  return r
+}
+export const buildFailure = (f) => /\bdoes not build for\b/i.test(f.text || '')
+// the platforms a finding is reported for: its own, less those the app did not run on (a build failure keeps its own)
+export function shownOn(f, ran) {
+  const own = f.os === 'both' ? ['ios', 'android'] : OSES.includes(f.os) ? [f.os] : []
+  return buildFailure(f) ? own : own.filter((k) => ran.has(k))
+}
+const unseen = (f, ran) => OSES.includes(f.os) && !shownOn(f, ran).length
 // the fix planner routes each finding to a lane so no file is in two lanes; the parallel fixers each take one lane
 const OWNERS = ['lane1', 'lane2', 'lane3']
 
@@ -185,10 +203,13 @@ const lockInfo = (f) => { try { const t = fs.readFileSync(f, 'utf8'); try { retu
 function takeLock(f, info, sameSession = false) {
   fs.mkdirSync(path.dirname(f), { recursive: true })
   const guard = `${f}.takeover`
-  for (let i = 0; i < 200; i++) {
+  // up to 10 s, not a count of tries: on Windows a removed lock stays "delete pending" while another claimer has it open,
+  // so creating and reading it both fail for a moment — tries without a pause ran out within milliseconds and left no one
+  // holding it (seen once in 25 three-way races on windows-latest)
+  for (const until = Date.now() + 10000; Date.now() < until; ) {
     try { fs.writeFileSync(f, JSON.stringify(info), { flag: 'wx' }); return null } catch { /* held */ }
     const raw = (() => { try { return fs.readFileSync(f, 'utf8') } catch { return null } })()
-    if (raw === null) continue // released meanwhile
+    if (raw === null) { sleepMs(10); continue } // released meanwhile, or (Windows) still being removed
     const h = lockInfo(f) || {}
     const exited = h.pid && pidAlive(h.pid) === false, mine = sameSession && h.pid && h.pid === info.pid
     if (!exited && !mine) return h
@@ -234,9 +255,15 @@ const gitQuiet = (root, ...args) => { try { return git(root, ...args) } catch { 
 const MAC = process.platform === 'darwin'
 // every helper command is killed after 120 s (a wedged adb server or simctl would otherwise hang the run); a caller may pass its own
 const run1 = (cmd, args, opts = {}) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 120000, ...opts }) } catch { return '' } }
-// The emulator's limits, whatever the AVD says: 2 GB of RAM and 2 cores. On Linux, software rendering: a host GPU driver
-// fault there can freeze the whole desktop (Windows resets a hung GPU driver itself; macOS renders through Metal).
-export const emulatorFlags = (platform = process.platform) => ['-memory', String(EMU_RAM_MB), '-cores', '2', ...(platform === 'linux' ? ['-gpu', 'swiftshader'] : [])]
+// The emulator's limits, whatever the AVD says: 2 GB of RAM and 2 cores. Graphics: -gpu auto on every OS — the host GPU
+// where the emulator trusts its driver, else its own software renderer (SwiftShader). Software rendering draws every frame
+// on the CPU, which is what starved the emulator into "isn't responding" on Linux (v0.9 forced it there). A computer whose
+// GPU driver misbehaves with the emulator: APP_FACTORY_EMULATOR_GPU=swiftshader_indirect forces software rendering.
+export const emulatorFlags = (env = process.env) => {
+  const gpu = env.APP_FACTORY_EMULATOR_GPU || 'auto'
+  if (!/^[a-z_]+$/.test(gpu)) throw new Error(`APP_FACTORY_EMULATOR_GPU must be an emulator -gpu mode (auto, host, swiftshader_indirect, …), got "${gpu}"`)
+  return ['-memory', String(EMU_RAM_MB), '-cores', '2', '-gpu', gpu]
+}
 // Android SDK tools: emulator and adb are .exe on Windows (found without the extension), avdmanager is a .bat
 const sdkTool = (sdk, t) => path.join(sdk, ...{ adb: ['platform-tools', 'adb'], emulator: ['emulator', 'emulator'], avdmanager: ['cmdline-tools', 'latest', 'bin', process.platform === 'win32' ? 'avdmanager.bat' : 'avdmanager'] }[t])
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -400,9 +427,8 @@ function cleanup(a) {
         ;(still ? kept : gone).push(still ? `simulator ${d.name} — delete failed` : [`simulator ${d.name}`, k, 'plugin test device'])
       }
       if (sdk && fs.existsSync(sdk)) {
-        const home = path.join(os.homedir(), '.android', 'avd')
-        for (const n of run1(sdkTool(sdk, 'emulator'), ['-list-avds']).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('af-'))) {
-          const k = kb(path.join(home, `${n}.avd`))
+        for (const n of ownAvds()) {
+          const home = avdDir(n), k = kb(path.join(home, `${n}.avd`))
           // a .bat needs a shell on Windows (Node refuses to start one without it)
           run1(sdkTool(sdk, 'avdmanager'), ['delete', 'avd', '-n', n], { input: '\n', stdio: ['pipe', 'pipe', 'ignore'], shell: process.platform === 'win32', env: { ...process.env, ...(java ? { JAVA_HOME: java } : {}) } })
           const still = fs.existsSync(path.join(home, `${n}.avd`))
@@ -764,15 +790,19 @@ export function auditReportMd(s) {
   const all = s.findings || []
   const runIssue = (f) => f.kind === 'test' || /^DECIDED:/.test(f.text) // about the test run, not the app
   const notDefect = all.filter((f) => !runIssue(f) && f.noFix) // checked, and shown not to be a problem
-  const app = all.filter((f) => !runIssue(f) && !f.noFix), by = (k, xs = app) => xs.filter((f) => f.severity === k)
+  const ranSet = new Set([...ranOn(s)].filter((k) => plat[k]?.inApp !== false)) // ran there, and the app has that platform
+  // filed for a platform the app did not run on: left out, and named in section 8
+  const unverified = all.filter((f) => !runIssue(f) && !f.noFix && unseen(f, ranSet))
+  const app = all.filter((f) => !runIssue(f) && !f.noFix && !unseen(f, ranSet)), by = (k, xs = app) => xs.filter((f) => f.severity === k)
   const fixStage = ri.stage === 'fix' // set by the fix stage's setup; an audit can also close a finding as not a defect
   const state = (f) => (f.status === 'resolved' ? (f.noFix ? 'not a defect' : 'fixed') : f.status === 'blocked' ? 'blocked' : f.pending ? 'fixed, waiting for its device check' : 'open')
   // still needs work: open or blocked (a blocked problem is still a problem — its cause is outside the code); in the fix
   // stage also a fix still waiting for its device check
   const unfixed = (f) => !['fixed', 'not a defect'].includes(state(f))
-  // on an app with one platform every problem is on that platform ("both", or an agent's wrong platform, reads as it)
+  // a problem reads as the platforms it was seen on: "both" with only Android run reads as Android
   const only = Object.keys(OS_NAME).filter((k) => plat[k]?.inApp)
-  const osOf = (f) => (!OSES.includes(f.os) ? null : only.length === 1 ? only[0] : f.os)
+  const tested = (k) => ranSet.has(k) && plat[k]?.inApp !== false
+  const osOf = (f) => { if (!OSES.includes(f.os)) return null; const on = shownOn(f, ranSet).filter((k) => plat[k]?.inApp !== false); return on.length === 2 ? 'both' : on[0] || null }
   const osLabel = (f) => ({ ios: 'iOS', android: 'Android', both: 'iOS and Android' }[osOf(f)] || 'platform not recorded')
   const onOs = (f, k) => osOf(f) === k || osOf(f) === 'both'
   // one line in a table cell: no line break, no bare pipe, never a whole log
@@ -796,14 +826,14 @@ export function auditReportMd(s) {
     return `| ${cell(g, 80)} | ${ns.length} | ${ns.filter((n) => n.seen).length} | ${app.filter((f) => ids.includes(f.feature) && unfixed(f)).length} | ${ns.filter((n) => s.features.find((x) => x.id === n.id)?.status === 'blocked').length} |`
   })
   const testCell = (r) => (!r ? '—' : `${{ passed: '✅', failed: '❌', skipped: '⏭', 'not finished': '⏳' }[r.status] || '?'} ${Object.values(r.runs).filter((x) => x === 'passed').length}/${Object.keys(r.runs).length}`)
-  const platLine = (k) => { const p = plat[k]; return !p ? `${OS_NAME[k]} — not recorded yet` : !p.inApp ? `${OS_NAME[k]} — not part of this app (no ${k === 'ios' ? 'ios/ Xcode' : 'android/ Gradle'} project), so not applicable` : p.tested ? `${OS_NAME[k]} — tested on ${p.devices || 'a device'}` : `${OS_NAME[k]} — in the app, not tested: ${p.note || 'no reason recorded'}` }
+  const platLine = (k) => { const p = plat[k]; return !p ? `${OS_NAME[k]} — not recorded yet` : !p.inApp ? `${OS_NAME[k]} — not part of this app (no ${k === 'ios' ? 'ios/ Xcode' : 'android/ Gradle'} project), so not applicable` : tested(k) ? `${OS_NAME[k]} — tested on ${p.devices || 'a device'}` : `${OS_NAME[k]} — in the app, not tested: ${p.note || 'the app did not run on a device'} — no problem is reported for it except its build` }
   const platRow = (k) => {
     const p = plat[k], na = p && !p.inApp, n = (sev) => (na || !p ? '—' : app.filter((f) => f.severity === sev && onOs(f, k)).length)
-    return `| ${OS_NAME[k]} | ${!p ? '—' : p.inApp ? 'yes' : 'no'} | ${!p ? '—' : na ? 'not applicable' : p.tested ? 'yes' : 'no'} | ${p?.tested ? cell(p.devices || 'a device', 200) : '—'} | ${n('critical')} | ${n('major')} | ${n('minor')} | ${cell(p ? (na ? 'the app has no project for this platform' : p.note || '') : '')} |`
+    return `| ${OS_NAME[k]} | ${!p ? '—' : p.inApp ? 'yes' : 'no'} | ${!p ? '—' : na ? 'not applicable' : tested(k) ? 'yes' : 'no'} | ${tested(k) ? cell(p?.devices || 'a device', 200) : '—'} | ${n('critical')} | ${n('major')} | ${n('minor')} | ${cell(p ? (na ? 'the app has no project for this platform' : p.note || '') : '')} |`
   }
   const verdict = fixStage
     ? (!top.length ? '**No critical or major problem was found by the audit**, so none needed fixing (section 10 lists anything else that changed).' : openTop.length ? `**Not finished:** ${openTop.length} critical or major problem${openTop.length === 1 ? ' in the app is' : 's in the app are'} not fixed yet (${openTop.map((f) => f.id).join(', ')}) — section 10 says where each one stands.` : `**Every critical and major problem the audit found is fixed** on the branch \`app-auditor-and-tester\`, each with a test or screenshot that proves it (section 10).`)
-    : (openTop.length ? `**Action needed:** ${[['critical', by('critical').filter(unfixed).length], ['major', by('major').filter(unfixed).length]].filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(' and ')} problem${openTop.length === 1 ? '' : 's'} in the app (section 3).` : app.length ? `**No critical or major problem found** in what was tested; ${by('minor').length} minor (section 4).` : '**No problem found** in what was tested — section 8 lists what could not be tested.')
+    : (openTop.length ? `**Action needed:** ${[['critical', by('critical').filter(unfixed).length], ['major', by('major').filter(unfixed).length]].filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(' and ')} problem${openTop.length === 1 ? '' : 's'} in the app (section 3).` : app.length ? `**No critical or major problem found** in what was tested; ${by('minor').length} minor (section 4).` : only.length && !only.some(tested) ? '**Not tested on a device:** the app did not run on a simulator or emulator in this run, so no problem is reported for it — section 8 says why and lists anything left out.' : '**No problem found** in what was tested — section 8 lists what could not be tested.')
   const issues = all.filter(runIssue)
   return [
     `# App audit — ${s.tree?.app || 'app'}`,
@@ -856,6 +886,7 @@ export function auditReportMd(s) {
     ...(ri.skipped || []).map((x) => `- ${x}`),
     ...(ri.fixSkipped || []).map((x) => `- Fix stage — ${x}`),
     ...(s.untested || []).map((u) => `- ${u.os === 'both' ? 'iOS and Android' : OS_NAME[u.os]}: ${u.reason}`),
+    ...(unverified.length ? [`- ${unverified.length} problem${unverified.length === 1 ? ' was' : 's were'} recorded for a platform the app did not run on in this run, so ${unverified.length === 1 ? 'it is' : 'they are'} not reported — no simulator or emulator showed ${unverified.length === 1 ? 'it' : 'them'}: ${unverified.map((f) => `${f.id} (${{ ios: 'iOS', android: 'Android', both: 'iOS and Android' }[f.os]})`).join(', ')}.`] : []),
     ...blocked.map((f) => `- ${node(f.id)} — needs ${String(f.blocked).replace(/^needs\s+/i, '')}; the run has no way to get it, so it is not tested.`),
     ...app.filter((f) => f.status === 'blocked').map((f) => `- ${f.id} (${node(f.feature)}) — a problem that cannot be fixed in the app's code: ${cell(f.note || 'no reason recorded', 300).replace(/\\\|/g, '|')}.`),
     ...missed.filter((n) => !blocked.some((b) => b.id === n.id)).map((n) => `- ${n.title} (${n.id}) — not reached on a device: ${n.missed.why}.`),
@@ -881,19 +912,97 @@ export function auditReportMd(s) {
   ].join('\n')
 }
 
+// Android's dialogs over the screen. "<app> isn't responding" (an ANR: a process's main thread did not take an input or
+// focus event within 5 s) and "<app> has stopped" are system windows; the window that has focus names their process
+// (dumpsys window: mCurrentFocus=Window{… Application Not Responding: <process>}). An ANR is the load of the moment as
+// often as the app: a starved emulator (software rendering, a just-booted system, the host's CPU busy) misses the 5 s with
+// ordinary startup work. So it is answered "Wait" (the app goes on; "Close app" would kill it and look like a crash),
+// its log lines are kept, and only the app's own ANR that comes back on a settled emulator is a finding.
+export function systemDialog(dumpsysWindow) {
+  const m = String(dumpsysWindow).match(/mCurrentFocus=Window\{\S+ \S+ (Application Not Responding|Application Error): ([^\s}]+)\}/)
+  return m ? { kind: m[1] === 'Application Error' ? 'stopped' : 'not responding', process: m[2] } : null
+}
+// the centre of the view with this resource id in a uiautomator dump (bounds="[x1,y1][x2,y2]")
+export function buttonCenter(xml, id) {
+  const m = String(xml).match(new RegExp(`resource-id="${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*?bounds="\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]"`))
+  return m ? [Math.round((+m[1] + +m[3]) / 2), Math.round((+m[2] + +m[4]) / 2)] : null
+}
+export const whose = (proc, app) => (app && (proc === app || proc.startsWith(`${app}:`)) ? 'app' : 'other')
+function answerDialog(adb, dev, app) {
+  const focus = () => systemDialog(run1(adb, ['-s', dev, 'shell', 'dumpsys', 'window'], { timeout: 30000 }))
+  const d = focus()
+  if (!d) return null
+  // its log: ActivityManager's "ANR in <process>" / "FATAL EXCEPTION" lines and the reason under them
+  const log = run1(adb, ['-s', dev, 'logcat', '-d', '-t', '3000', 'ActivityManager:E', 'AndroidRuntime:E', '*:S'], { timeout: 30000 }).split('\n').map((l) => l.trim())
+    .filter((l) => /ANR in |Reason: |FATAL EXCEPTION|Process: /.test(l)).slice(-6)
+  const button = d.kind === 'not responding' ? ['android:id/aerr_wait', 'Wait'] : ['android:id/aerr_close', 'Close app']
+  const xy = buttonCenter(run1(adb, ['-s', dev, 'shell', 'uiautomator dump /sdcard/af-dialog.xml >/dev/null 2>&1; cat /sdcard/af-dialog.xml'], { timeout: 30000 }), button[0])
+  if (xy) run1(adb, ['-s', dev, 'shell', 'input', 'tap', String(xy[0]), String(xy[1])], { timeout: 15000 })
+  // up to 15 s: on a slow emulator a closed "has stopped" dialog took over 5 s to go (CI, 2 cores)
+  let cleared = false
+  for (let i = 0; i < 15 && !cleared; i++) { sleepMs(1000); cleared = !focus() }
+  return { ...d, whose: whose(d.process, app), answered: xy ? button[1] : null, cleared, log }
+}
+const dialogNext = (d, dev) => !d.cleared ? `the dialog could not be answered (${d.answered ? 'it stayed after the tap' : 'its button was not found'}) — \`app-restart\`, then \`device-reset\` if it is still there; never a finding by itself`
+  : d.whose === 'other' ? `${d.process} — not the app — ${d.kind === 'stopped' ? 'stopped; its dialog was closed' : 'was not answering; answered Wait'}. Never a finding about the app: probe again and redo your step`
+  : d.kind === 'stopped' ? 'the app has stopped (a crash): a critical finding --kind crash with your steps and these log lines; relaunch it and go on'
+  : `the app did not answer input within 5 s (answered Wait, the app goes on). Not a finding yet — the emulator may have been starved: \`settle ${dev}\`, then redo the step once; "not responding" again → a major finding --kind hang "not responding in <step>" with these log lines`
+
+// the app seen running on this platform's device: evidence for ranOn (only inside a run, under the write lock)
+function noteRan(platform, dev) {
+  if (!fs.existsSync(file())) return
+  locked(() => { const s = load(); if (s.ranOn?.[platform]) return; (s.ranOn ||= {})[platform] = { device: dev, at: now() }; save(s) })
+}
+// what the screen shows now, as a short hash (null when no screenshot could be taken — a frozen device times out)
+function screenHash(platform, dev, sdk) {
+  const tmp = path.join(os.tmpdir(), `screen-${process.pid}.png`)
+  if (platform === 'ios') run1('xcrun', ['simctl', 'io', dev, 'screenshot', tmp])
+  else { try { fs.writeFileSync(tmp, execFileSync(sdkTool(sdk, 'adb'), ['-s', dev, 'exec-out', 'screencap', '-p'], { maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000 })) } catch { /* none */ } }
+  if (!fs.existsSync(tmp)) return null
+  const h = crypto.createHash('sha1').update(fs.readFileSync(tmp)).digest('hex').slice(0, 12); fs.rmSync(tmp); return h
+}
+// the app's own window has the focus (dumpsys window: mCurrentFocus=Window{… u0 <app>/<activity>})
+export const appFocused = (dumpsysWindow, app) => { const m = String(dumpsysWindow).match(/mCurrentFocus=Window\{\S+ \S+ ([^}\s]+)\}/); return Boolean(m && app && m[1].startsWith(`${app}/`)) }
+// wait-app <udid|serial> --platform ios|android --app <id> [--max <seconds>] — instead of a fixed pause after launching or
+// reopening the app: returns as soon as the app is up. Android: its process runs and its window has the focus (a system
+// dialog over it is answered as probe answers it); iOS: its process runs and two screenshots 1 s apart match, or 5 s after
+// it started (an app playing video never holds still). "ready": false after --max seconds (60) — then probe.
+// A fixed pause (sleep 20) waits the full time on a fast device and not long enough on a slow one.
+function waitApp(a) {
+  const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk, max = Number(o('--max') || 60)
+  if (!dev || !['ios', 'android'].includes(platform) || !app || !(max > 0)) throw new Error('wait-app <udid|serial> --platform ios|android --app <id> [--max <seconds>]')
+  const t0 = Date.now(), secs = () => Math.round((Date.now() - t0) / 100) / 10, dialogs = [], adb = sdk ? sdkTool(sdk, 'adb') : null
+  let aliveAt = null, last = null
+  while (Date.now() - t0 < max * 1000) {
+    if (appAlive(platform, dev, app, sdk)) {
+      aliveAt ??= Date.now()
+      if (platform === 'android') {
+        const w = run1(adb, ['-s', dev, 'shell', 'dumpsys', 'window'], { timeout: 30000 })
+        if (systemDialog(w)) { const d = answerDialog(adb, dev, app); if (d) dialogs.push(d); continue }
+        if (appFocused(w, app)) { noteRan(platform, dev); return JSON.stringify({ ready: true, seconds: secs(), ...(dialogs.length ? { dialogs } : {}) }) }
+      } else {
+        const h = screenHash(platform, dev, sdk)
+        if ((h && h === last) || Date.now() - aliveAt > 5000) { noteRan(platform, dev); return JSON.stringify({ ready: true, seconds: secs() }) }
+        last = h
+      }
+    }
+    sleepMs(500)
+  }
+  return JSON.stringify({ ready: false, seconds: secs(), appRunning: Boolean(aliveAt), ...(dialogs.length ? { dialogs } : {}), next: 'not up within the time: `probe`, then the stuck steps (app-restart, device-reset)' })
+}
+
 // Facts for a by-hand stuck check: is the device up, is the app's process running, and what the screen shows now
 // (a hash — two probes with the same hash and no reaction to a tap means a frozen screen). The agent acts on these, not on a guess.
 function probe(a) {
   const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
   if (!dev || !['ios', 'android'].includes(platform)) throw new Error('probe <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
-  const up = deviceUp(platform, dev, sdk), alive = appAlive(platform, dev, app, sdk)
-  let screen = null
-  if (up) {
-    const tmp = path.join(os.tmpdir(), `probe-${process.pid}.png`)
-    if (platform === 'ios') run1('xcrun', ['simctl', 'io', dev, 'screenshot', tmp])
-    else { try { fs.writeFileSync(tmp, execFileSync(sdkTool(sdk, 'adb'), ['-s', dev, 'exec-out', 'screencap', '-p'], { maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000 })) } catch { /* no screenshot (a frozen device times out) */ } }
-    if (fs.existsSync(tmp)) { screen = crypto.createHash('sha1').update(fs.readFileSync(tmp)).digest('hex').slice(0, 12); fs.rmSync(tmp) }
-  }
+  const up = deviceUp(platform, dev, sdk)
+  // Android's own dialog over the screen is answered first, by this script — never by the agent's tap
+  const dialog = up && platform === 'android' ? answerDialog(sdkTool(sdk, 'adb'), dev, app) : null
+  const alive = appAlive(platform, dev, app, sdk)
+  const screen = up ? screenHash(platform, dev, sdk) : null
+  if (alive === true) noteRan(platform, dev)
+  if (dialog) return JSON.stringify({ device: up, app: alive, screen, state: dialog.kind, dialog, next: dialogNext(dialog, dev) })
   const state = up === false ? 'device down' : alive === false ? 'app not running' : 'up'
   return JSON.stringify({ device: up, app: alive, screen, state, next: { 'device down': '`device-reset`, then reinstall and continue', 'app not running': 'the app crashed or was closed: a critical finding if your last action closed it (with the steps), then relaunch it and go on', up: 'compare screen with the probe before your last tap: the same hash after a tap that should change the screen, twice → `app-restart`' }[state] })
 }
@@ -912,11 +1021,14 @@ function stray(root) {
 }
 
 // Splits the integration test files across n runners, largest first onto the lightest runner (size ≈ run time).
-function shard(n, root) {
-  if (!(n >= 1)) throw new Error('shard <n> [--root <dir>]')
+function shard(n, root, name = null) {
+  if (!(n >= 1)) throw new Error('shard <n> [--root <dir>] [--name <regex>]')
+  // --name: only the files with a test the name filter can run (a node id in the file) — on a device each file is a build,
+  // an install and a launch, which a file with nothing to run would cost for nothing
+  const re = name ? new RegExp(name) : null
   // only this plugin's flow tests: the app's own integration tests have setups this run does not know
   const dirp = path.join(root, 'integration_test', 'app_auditor_and_tester')
-  const files = fs.existsSync(dirp) ? fs.readdirSync(dirp).filter((f) => f.endsWith('_flow_test.dart')).map((f) => ({ f: `integration_test/app_auditor_and_tester/${f}`, b: fs.statSync(path.join(dirp, f)).size })) : []
+  const files = fs.existsSync(dirp) ? fs.readdirSync(dirp).filter((f) => f.endsWith('_flow_test.dart') && (!re || re.test(fs.readFileSync(path.join(dirp, f), 'utf8')))).map((f) => ({ f: `integration_test/app_auditor_and_tester/${f}`, b: fs.statSync(path.join(dirp, f)).size })) : []
   const runners = Array.from({ length: n }, () => ({ files: [], bytes: 0 }))
   for (const x of files.sort((p, q) => q.b - p.b)) { const r = runners.reduce((m, r) => (r.bytes < m.bytes ? r : m)); r.files.push(x.f); r.bytes += x.b }
   return JSON.stringify(runners.map((r) => r.files))
@@ -1188,14 +1300,24 @@ function measureDevices(sdk) {
     ...emus.map((n) => ({ kind: 'emulator', name: n, mb: treeMB(rows, mem, (r) => /\bqemu|\bemulator/i.test(r.exe) && new RegExp(`-avd\\s+${n}(\\s|$)`).test(r.cmd)) }))]
 }
 // capacity <kind> [--max <n>] [--beside <kind,kind,…>] — how many fit now, with what runs beside them already counted
-export function capacityFor(kind, availableMB, max = 99, besideKinds = []) {
+// CPU, beside memory, for agents without a device: a running emulator needs the host's CPU at once — its 2 cores and its
+// rendering (EMU_HOST_CORES) — and a test writer's compile keeps about one core busy. While an af-… emulator runs, at most
+// cores − 3 per emulator writers run at once (at least 1). Every flutter command also runs at low priority (nice -n 10 in
+// the workflow), so what is left over goes to the emulator first.
+export const EMU_HOST_CORES = 3
+export function capacityFor(kind, availableMB, max = 99, besideKinds = [], cpu = null) {
   if (!Number.isInteger(max) || max < 0) throw new Error(`capacity: --max must be a whole number, got "${max}"`)
-  const each = cost(kind), besideMB = besideKinds.reduce((t, k) => t + cost(k).mb, 0)
-  return { kind, availableMB, reserveMB: RESERVE_MB, besideMB, eachMB: each.mb, basis: each.basis, count: fit(availableMB - besideMB, each.mb, max) }
+  const each = cost(kind), besideMB = besideKinds.reduce((t, k) => t + cost(k).mb, 0), byMemory = fit(availableMB - besideMB, each.mb, max)
+  const byCores = kind === 'writer' && cpu && cpu.emulators > 0 ? Math.max(1, cpu.cores - EMU_HOST_CORES * cpu.emulators) : null
+  return { kind, availableMB, reserveMB: RESERVE_MB, besideMB, eachMB: each.mb, basis: each.basis, count: byCores === null ? byMemory : Math.min(byMemory, byCores),
+    ...(byCores === null ? {} : { coresBasis: `${cpu.cores} cores − ${EMU_HOST_CORES} for each of ${cpu.emulators} running emulator(s) = ${byCores} writer(s) at most` }) }
 }
+// the plugin's emulators running now: its qemu process, started with -avd af-…
+export const runningEmulators = (rows) => rows.filter((r) => /qemu-system/i.test(path.basename(r.exe.replace(/\\/g, '/'))) && /-avd\s+af-/.test(r.cmd)).length
 function capacity(a) {
   const o = optOf(a), m = o('--max')
-  return JSON.stringify(capacityFor(a[0], freeMB(), m === null ? 99 : /^\d+$/.test(m) ? Number(m) : m, (o('--beside') || '').split(',').filter(Boolean)))
+  const cpu = a[0] === 'writer' ? { cores: os.availableParallelism(), emulators: runningEmulators(processRows()) } : null
+  return JSON.stringify(capacityFor(a[0], freeMB(), m === null ? 99 : /^\d+$/.test(m) ? Number(m) : m, (o('--beside') || '').split(',').filter(Boolean), cpu))
 }
 // make-room's note of what each device took while it ran — the figure recorded, or why not
 export const noteMeasured = (measured) => measured.map((m) => `${m.name}: ${m.mb} MB while running${recordCost(m.kind, m.mb) ? ' (recorded)' : ' (not recorded: its processes were not found)'}`)
@@ -1237,6 +1359,94 @@ function makeRoom(a) {
   if (kind && after < needFor(kind)) throw new Error(`NOT ENOUGH MEMORY: ${text}; ${needFor(kind)} MB needed: ${cost(kind).basis} + ${RESERVE_MB} MB always kept free — do not start the device; record it with untested and go on without it`)
   return text
 }
+// The guest's CPU busy share between two /proc/stat "cpu" lines (user nice system idle iowait irq softirq steal): steal
+// counts as busy — it is the host taking the emulator's CPU away.
+export function cpuBusy(a, b) {
+  const f = (l) => String(l).trim().split(/\s+/).slice(1, 9).map(Number), x = f(a), y = f(b), d = y.map((v, i) => v - (x[i] || 0))
+  const total = d.reduce((t, v) => t + v, 0), idle = d[3] + (d[4] || 0)
+  return total > 0 ? Math.round((100 * (total - idle)) / total) : 0
+}
+// Settled: two 3 s samples in a row at most 50% busy (with 2 cores, one core's worth). A cold boot reports
+// sys.boot_completed while it still optimizes packages and starts services for minutes; an app launched into that misses
+// Android's 5 s input deadline. At most maxS seconds — then the run goes on and says so.
+export const SETTLE = { busyPct: 50, samples: 2, maxS: 180 }
+export function settleLoop(sample, maxS = SETTLE.maxS, clock = Date.now) {
+  const t0 = clock(), samples = []
+  while (clock() - t0 < maxS * 1000) {
+    const b = sample()
+    if (b === null) { sleepMs(2000); continue }
+    samples.push(b)
+    if (samples.length >= SETTLE.samples && samples.slice(-SETTLE.samples).every((x) => x <= SETTLE.busyPct)) return { settled: true, seconds: Math.round((clock() - t0) / 1000), busy: samples }
+  }
+  return { settled: false, seconds: Math.round((clock() - t0) / 1000), busy: samples }
+}
+function settle(adb, serial, maxS) {
+  return settleLoop(() => { const l = run1(adb, ['-s', serial, 'shell', 'head -n 1 /proc/stat; sleep 3; head -n 1 /proc/stat'], { timeout: 20000 }).split('\n').filter((x) => x.startsWith('cpu ')); return l.length === 2 ? cpuBusy(l[0], l[1]) : null }, maxS)
+}
+// what draws the emulator's screen: the GPU's name, or SwiftShader (software, on the CPU)
+const renderer = (adb, serial) => (run1(adb, ['-s', serial, 'shell', "dumpsys SurfaceFlinger | grep -m 1 '^GLES:'"], { timeout: 30000 }).trim().replace(/^GLES:\s*/, '') || 'unknown')
+const runningSerial = (sdk, avd) => run1(sdkTool(sdk, 'adb'), ['devices'], { timeout: 15000 }).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd) || ''
+// A child started detached and never waited on stays a zombie once it exits: "exited" is gone or Z (POSIX); gone (Windows)
+const exited = (pid) => (process.platform === 'win32' ? !pidAlive(pid) : /^(Z|$)/.test(run1('ps', ['-o', 'stat=', '-p', String(pid)]).trim()))
+// Starts an emulator (the one process allowed to keep running — a window, like the Simulator app) and waits for it to
+// boot (≤ 300 s). Its output goes to ~/.app-factory/emulator-<avd>.log. One that exits at once with -gpu auto (a GPU or
+// driver it cannot use) is started once more with software rendering.
+function bootEmulator(sdk, avd, extra = []) {
+  const logf = path.join(path.dirname(costsFile()), `emulator-${avd}.log`); fs.mkdirSync(path.dirname(logf), { recursive: true })
+  const dirOf = avdDir(avd), avdEnv = dirOf ? { ANDROID_AVD_HOME: dirOf } : {}
+  const start = (env) => { const fd = fs.openSync(logf, 'w'), p = spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, ...extra, '-no-snapshot-save', '-no-audio', ...emulatorFlags(env)], { detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, ...avdEnv } }); p.unref(); fs.closeSync(fd); return p }
+  const tail = () => { try { return fs.readFileSync(logf, 'utf8').trim().split('\n').slice(-5).join(' | ') } catch { return '' } }
+  const t0 = Date.now()
+  let p = start(process.env), soft = false, serial = ''
+  for (const until = t0 + 300000; Date.now() < until && !serial; ) {
+    sleepMs(2000)
+    if (exited(p.pid)) {
+      // a missing system library is not a graphics problem: say which, never retry
+      const lib = (tail().match(/error while loading shared libraries: (\S+?):/) || [])[1]
+      if (lib) throw new Error(`${avd} cannot start: this computer lacks the system library ${lib} the emulator needs — install it with the system's package manager (Ubuntu/Debian: see INSTALL.md, "Android emulator won't start"); record it with untested android`)
+      if (soft || emulatorFlags().at(-1) !== 'auto') throw new Error(`${avd} exited at start: ${tail()} — record it with untested android`)
+      soft = true; p = start({ ...process.env, APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }); continue
+    }
+    const x = runningSerial(sdk, avd)
+    if (x && run1(sdkTool(sdk, 'adb'), ['-s', x, 'shell', 'getprop', 'sys.boot_completed'], { timeout: 15000 }).trim() === '1') serial = x
+  }
+  if (!serial) throw new Error(`${avd} did not boot within 5 minutes: ${tail()} — record it with untested android`)
+  return { serial, bootSeconds: Math.round((Date.now() - t0) / 1000), ...(soft ? { gpuFallback: '-gpu auto exited at start; started with swiftshader_indirect (software)' } : {}) }
+}
+// emulator <af-…> --root <project> [--sdk <dir>] [--for emulator] — the one way a run starts the Android emulator. One
+// already running is used as it is; otherwise room is made (make-room --for android-runner: NOT ENOUGH MEMORY unless the
+// emulator and a build beside it fit with 1 GB kept free — --for emulator: the emulator alone, when nothing is built beside
+// it), 6 GB of disk checked, it is started and booted. Either way it is settled before the serial is returned.
+function emulatorCmd(a) {
+  const o = optOf(a), avd = a[0], sdk = o('--sdk') || findTools().androidSdk
+  if (!avd || !avd.startsWith('af-')) throw new Error('emulator <af-… avd> --root <project> [--sdk <dir>] — only the plugin\'s own emulators')
+  if (!sdk) throw new Error('no Android SDK found — pass --sdk')
+  const kind = o('--for') || 'android-runner'
+  if (!['android-runner', 'emulator'].includes(kind)) throw new Error(`emulator: --for android-runner (the default) or emulator, got "${kind}"`)
+  let serial = runningSerial(sdk, avd), boot = { started: false }
+  if (!serial) {
+    makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', kind])
+    const avdHome = path.join(os.homedir(), '.android'), st = fs.statfsSync(fs.existsSync(avdHome) ? avdHome : os.homedir()), gb = Math.floor((st.bavail * st.bsize) / 1073741824)
+    if (gb < 6) throw new Error(`NOT ENOUGH DISK: ${gb} GB free, 6 GB needed — do not start the emulator; record it with untested android`)
+    boot = { started: true, ...bootEmulator(sdk, avd) }
+    serial = boot.serial
+  }
+  const adb = sdkTool(sdk, 'adb')
+  return JSON.stringify({ serial, avd, ...boot, settle: settle(adb, serial), renderer: renderer(adb, serial) })
+}
+// The system image an AVD was made from, as sdkmanager names it — config.ini's image.sysdir.1
+// (system-images/android-35/google_apis/x86_64/ → system-images;android-35;google_apis;x86_64); "" when there is none
+export const avdImageOf = (configIni) => { const m = String(configIni).match(/^image\.sysdir\.1\s*=\s*(.+)$/m); return m ? m[1].trim().replace(/[\\/]+$/, '').split(/[\\/]+/).join(';') : '' }
+// Where AVDs live. avdmanager (cmdline-tools) writes them under $XDG_CONFIG_HOME/.android/avd when XDG_CONFIG_HOME is set
+// (GitHub's Linux runners, some Linux desktops), while the emulator only looks in $ANDROID_AVD_HOME, $ANDROID_SDK_HOME/avd
+// and ~/.android/avd ("Unknown AVD name"). The folder that holds <avd>.ini is the one — given to the emulator as ANDROID_AVD_HOME.
+export const avdHomes = (env = process.env, home = os.homedir()) => [...new Set([env.ANDROID_AVD_HOME, env.ANDROID_USER_HOME && path.join(env.ANDROID_USER_HOME, 'avd'),
+  env.ANDROID_SDK_HOME && path.join(env.ANDROID_SDK_HOME, 'avd'), path.join(home, '.android', 'avd'), env.XDG_CONFIG_HOME && path.join(env.XDG_CONFIG_HOME, '.android', 'avd'),
+  path.join(home, '.config', '.android', 'avd')].filter(Boolean))]
+export const avdDir = (avd, env, home) => avdHomes(env, home).find((d) => fs.existsSync(path.join(d, `${avd}.ini`))) || null
+// the plugin's own AVDs (af-…), wherever avdmanager put them
+const ownAvds = () => [...new Set(avdHomes().flatMap((d) => { try { return fs.readdirSync(d).filter((f) => /^af-.*\.ini$/.test(f)).map((f) => f.slice(0, -4)) } catch { return [] } }))]
+
 function deviceReset(a) {
   const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
   if (!dev || !platform) throw new Error('device-reset <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
@@ -1259,13 +1469,9 @@ function deviceReset(a) {
   for (const until = Date.now() + 60000; Date.now() < until && run1(adb, ['devices'], quick).includes(dev); ) sleepMs(1000)
   // the same memory floor as a first boot: an emulator booted into too little memory freezes the computer, not the app
   makeRoom(['--sdk', sdk, '--for', 'emulator'])
-  // the emulator is the one process allowed to keep running (a window, like the Simulator app)
-  spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, '-wipe-data', '-no-snapshot-load', '-no-audio', ...emulatorFlags()], { detached: true, stdio: 'ignore' }).unref()
-  run1(adb, ['wait-for-device'], { timeout: 180000 })
-  let serial = ''
-  for (const until = Date.now() + 300000; Date.now() < until && !serial; ) { sleepMs(2000); serial = run1(adb, ['devices'], quick).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd && run1(adb, ['-s', x, 'shell', 'getprop', 'sys.boot_completed'], quick).trim() === '1') || '' }
-  if (!serial) throw new Error(`${avd} did not boot again within 5 minutes after the reset — record it with untested android`)
-  return `reset ${avd}: ${killed.length} process(es) driving it stopped, emulator stopped, started with its data wiped (apps, caches, temp files), booted as ${serial}; ${mem()} — use that serial from now on`
+  const { serial } = bootEmulator(sdk, avd, ['-wipe-data', '-no-snapshot-load'])
+  const st = settle(adb, serial)
+  return `reset ${avd}: ${killed.length} process(es) driving it stopped, emulator stopped, started with its data wiped (apps, caches, temp files), booted as ${serial}, ${st.settled ? `settled in ${st.seconds} s` : `still busy after ${st.seconds} s (${st.busy.at(-1)}% CPU) — expect it slow`}; ${mem()} — use that serial from now on`
 }
 
 // ── Layout suspects (responsive skill R1, R3, R5, R7, R12) ─────────────────────────────────────────────────
@@ -1306,6 +1512,10 @@ function run([cmd, ...a]) {
   if (cmd === 'probe') return probe(a)
   if (cmd === 'app-restart') return appRestart(a)
   if (cmd === 'device-reset') return deviceReset(a)
+  if (cmd === 'emulator') return emulatorCmd(a)
+  if (cmd === 'wait-app') return waitApp(a)
+  if (cmd === 'settle') { const sdk = optOf(a)('--sdk') || findTools().androidSdk; if (!a[0] || !sdk) throw new Error('settle <serial> [--sdk <dir>]'); return JSON.stringify(settle(sdkTool(sdk, 'adb'), a[0])) }
+  if (cmd === 'avd-image') { if (!a[0]) throw new Error('avd-image <avd>'); try { return avdImageOf(fs.readFileSync(path.join(avdDir(a[0]), `${a[0]}.avd`, 'config.ini'), 'utf8')) } catch { return '' } }
   if (cmd === 'make-room') return makeRoom(a)
   if (cmd === 'capacity') return capacity(a)
   if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
@@ -1316,7 +1526,7 @@ function run([cmd, ...a]) {
   if (cmd === 'resume') return resumeRun(a)
   if (cmd === 'stray') return stray(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
   if (cmd === 'unblock') return unblock(a)
-  if (cmd === 'shard') return shard(Number(a[0]), a[1] === '--root' ? path.resolve(a[2]) : process.cwd())
+  if (cmd === 'shard') { const o = optOf(a); return shard(Number(a[0]), path.resolve(o('--root') || '.'), o('--name')) }
   if (cmd === 'claim') {
     const info = { since: now(), pid: claudePid() }
     const h = takeLock(lock(), info, true)
@@ -1448,6 +1658,17 @@ function run([cmd, ...a]) {
   }
   // What this computer or run could not test, and why — never a finding: a missing tool, too little memory or disk, an
   // emulator that would not boot is about the test setup, not the app, so it goes in the report's "Not tested" section.
+  // senior QA's scenarios, recorded as each one finishes, so an attempt that stops (an API stall, a restart) is continued
+  // by the next one instead of redone: scenario done <ios-se|ios-17|ios-pro-max|android> <n> "<what was checked, filed ids>"
+  // and scenario list <device> — the ones already done on that device
+  if (cmd === 'scenario') {
+    const [sub, on, n, ...rest] = a, devs = ON_KEYS.filter((k) => k !== 'widget')
+    if (!['done', 'list'].includes(sub) || !devs.includes(on) || (sub === 'done' && (!/^\d+$/.test(n || '') || !rest.length))) throw new Error(`scenario done <${devs.join('|')}> <n> "<what was checked, filed ids>" | scenario list <device>`)
+    const mine = ((s.scenarios ||= {})[on] ||= {})
+    if (sub === 'list') return Object.keys(mine).length ? Object.entries(mine).map(([k, v]) => `scenario ${k} done on ${on} at ${v.at}: ${v.summary}`).join('\n') : `no scenario done on ${on} yet`
+    mine[n] = { summary: rest.join(' '), at: now() }; save(s)
+    return `scenario ${n} recorded as done on ${on}`
+  }
   if (cmd === 'untested') {
     const [on, ...why] = a
     if (!OSES.includes(on) || !why.length) throw new Error('untested <ios|android|both> <what could not be tested, and why...>')
@@ -1556,7 +1777,9 @@ function run([cmd, ...a]) {
     // With a lane, the brief is that fixer's inbox: its own findings to fix, everyone else's to leave alone.
     const isMine = (f) => who.includes(f.owner)
     const pend = open.filter((f) => f.pending)
-    const live = open.filter((f) => !f.pending)
+    // the fix stage fixes what the audit saw on a device; a problem filed for a platform that never ran is not in the report
+    const ranNow = ranOn(s), skip = (f) => s.runinfo?.stage === 'fix' && unseen(f, ranNow)
+    const live = open.filter((f) => !f.pending && !skip(f))
     const mine = who.length ? live.filter(isMine) : live
     const others = who.length ? live.filter((f) => !isMine(f)) : []
     return [
@@ -1580,7 +1803,7 @@ function run([cmd, ...a]) {
       passing: count(s.features, 'status', 'passing'),
       blocked: count(s.features, 'status', 'blocked'),
       openFindings: count(s.findings, 'status', 'open'),
-      blocking: s.findings.filter((f) => f.status === 'open' && f.severity !== 'minor').length,
+      blocking: s.findings.filter((f) => f.status === 'open' && f.severity !== 'minor' && !(s.runinfo?.stage === 'fix' && unseen(f, ranOn(s)))).length,
       // a finding fixed but awaiting its device test still blocks; it is in no fixer's inbox
       pendingDevice: s.findings.filter((f) => f.status === 'open' && f.pending).length,
       handoffs: s.handoffs.length,
@@ -1772,6 +1995,10 @@ function selftest() {
   const it = 'integration_test/app_auditor_and_tester'
   put0(`${it}/a_flow_test.dart`, 'x'.repeat(900)); put0(`${it}/b_flow_test.dart`, 'x'.repeat(500)); put0(`${it}/c_flow_test.dart`, 'x'.repeat(400)); put0(`${it}/helpers.dart`, 'x'.repeat(9999)); put0('integration_test/app_own_test.dart', 'x'.repeat(5000))
   assert.deepEqual(JSON.parse(run(['shard', '2', '--root', pj])), [[`${it}/a_flow_test.dart`, `${it}/home_flow_test.dart`], [`${it}/b_flow_test.dart`, `${it}/c_flow_test.dart`]])
+  // --name (the nodes a fix changed): only the files with one of those nodes — a file with nothing to run costs a build and an install on a device
+  put0(`${it}/b_flow_test.dart`, "testWidgets('F2 Search N3 N4', (t) async {});"); put0(`${it}/c_flow_test.dart`, "testWidgets('F3 Settings N13', (t) async {});")
+  assert.deepEqual(JSON.parse(run(['shard', '1', '--root', pj, '--name', '\\b(N3|N9)\\b'])), [[`${it}/b_flow_test.dart`]], 'N3 is in b; N13 in c is not N3')
+  assert.deepEqual(JSON.parse(run(['shard', '1', '--root', pj, '--name', '\\b(N9)\\b'])), [[]])
 
   // tree + affected: an existing app's tree registers nodes and branches; a changed file maps to the branches that list it
   const pa = fs.mkdtempSync(path.join(os.tmpdir(), 'aff-'))
@@ -1919,6 +2146,7 @@ function selftest() {
   // the report: one document for a project manager — verdict, platforms, problems by category and platform, coverage, tests
   assert.throws(() => run(['audit-report']), /audit-report <file\.json>/)
   const rmf = path.join(pa, 'rm.json'); fs.writeFileSync(rmf, JSON.stringify({ devices: 'iPhone 17, iPhone SE, Android af-standard', scenarios: '- size matrix on 5 phones at text ×1/×2/×3\n- flow tests on 3 iPhones and Android' }))
+  { const st = load(); st.ranOn = { ios: { device: 'S1', at: 't' }, android: { device: 'emulator-5554', at: 't' } }; save(st) } // the app ran on both
   run(['audit-report', rmf]); fs.rmSync(rmf)
   const ar = () => fs.readFileSync(path.join(pa, '.pipeline/AUDIT_REPORT.md'), 'utf8')
   assert.match(ar(), /^# App audit — demo\n\nAudit only: nothing in the app was changed\./)
@@ -1937,13 +2165,20 @@ function selftest() {
   assert.ok(!/\| X\d+ \| major \| Other \|/.test(ar()) && !/### 4\.6 Other\n_[^\n]*_\n\n- /.test(ar()), 'neither appears among the problems')
   // a test-setup gap is "not tested", never a problem
   assert.throws(() => run(['untested', 'web', 'x']), /untested <ios\|android\|both>/)
+  // senior QA continues where a stopped attempt left off
+  assert.equal(run(['scenario', 'list', 'android']), 'no scenario done on android yet')
+  assert.equal(run(['scenario', 'done', 'android', '3', 'navigation: back on every node; filed X7']), 'scenario 3 recorded as done on android')
+  assert.match(run(['scenario', 'list', 'android']), /^scenario 3 done on android at .*: navigation: back on every node; filed X7$/); assert.equal(run(['scenario', 'list', 'ios-se']), 'no scenario done on ios-se yet', 'per device: scenario 6 runs on every iPhone')
+  assert.throws(() => run(['scenario', 'done', 'android', 'three', 'x']), /scenario done <ios-se\|ios-17\|ios-pro-max\|android> <n>/); assert.throws(() => run(['scenario', 'done', 'widget', '1', 'x']), /scenario done/)
   run(['untested', 'android', 'the emulator was not started: free memory 1300 MB, 4096 MB needed']); run(['untested', 'android', 'the emulator was not started: free memory 1300 MB, 4096 MB needed'])
   assert.equal((ar().match(/- Android: the emulator was not started: free memory 1300 MB, 4096 MB needed/g) || []).length, 1, 'recorded once in section 8')
   // the platforms: one the app has no project for is not applicable — no counts, and "both" problems read as the other platform
   const rip = path.join(pa, 'rip.json'); fs.writeFileSync(rip, JSON.stringify({ platforms: { ios: { inApp: false, tested: false }, android: { inApp: true, tested: true, devices: 'Android emulator af-standard' } } })); run(['runinfo', 'set', rip]); fs.rmSync(rip)
   assert.match(ar(), /- \*\*Platforms:\*\* iOS — not part of this app \(no ios\/ Xcode project\), so not applicable; Android — tested on Android emulator af-standard\./)
   assert.match(ar(), /\| iOS \| no \| not applicable \| — \| — \| — \| — \| the app has no project for this platform \|/)
-  assert.match(ar(), /\| Android \| yes \| yes \| Android emulator af-standard \| 1 \| 2 \| 0 \|/, 'on an Android-only app every problem counts on Android — also one an agent marked iOS')
+  assert.match(ar(), /\| Android \| yes \| yes \| Android emulator af-standard \| 1 \| 1 \| 0 \|/, 'on an Android-only app a problem filed for both counts on Android')
+  assert.match(ar(), /- 1 problem was recorded for a platform the app did not run on in this run, so it is not reported — no simulator or emulator showed it: X\d+ \(iOS\)\./, 'one filed for iOS, where the app never ran, is left out and named')
+  assert.doesNotMatch(ar().split('## 8.')[0], /· iOS · /, 'and appears nowhere among the problems')
   assert.match(ar(), /- \*\*X1\*\* · major · Android · Item detail \(N3\)/, 'a shared-code problem on an Android-only app is an Android problem')
   // the report is self-contained: coverage by part of the app and the full test-case table are in it
   assert.match(ar(), /## 5\. Coverage by part of the app\n\| Part of the app \| Screens\/states \| Seen on a device \| Problems not fixed \| Blocked screens \|\n\|---\|---\|---\|---\|---\|\n\| home \| 1 \| 1 \| 0 \| 0 \|\n\| items \| 4 \| 0 \| 1 \| 0 \|\n\| settings \| 2 \| 0 \| 0 \| 1 \|/)
@@ -1971,7 +2206,7 @@ function selftest() {
       const ri = path.join(d, 'ri.json'); fs.writeFileSync(ri, '{}'); run(['runinfo', 'set', ri]); return fs.readFileSync(path.join(dir(), 'AUDIT_REPORT.md'), 'utf8') }
     const tree = { app: 'Shop', nodes: { N1: { id: 'N1', title: 'Pay', kind: 'screen', parent: null, seen: { shot: 'x' } }, N2: { id: 'N2', title: 'Cart | list', kind: 'screen', parent: 'N1' } } }
     const both = { ios: { inApp: true, tested: true, devices: 'iPhone 17' }, android: { inApp: true, tested: true, devices: 'Android emulator af-standard' } }
-    let r = render({ tree, groups: { 'ma|p': ['N1', 'N2'] }, reportMeta: { devices: 'iPhone 17, Android emulator af-standard', scenarios: '- s' }, runinfo: { stage: 'audit', platforms: both }, findings: [
+    let r = render({ tree, groups: { 'ma|p': ['N1', 'N2'] }, reportMeta: { devices: 'iPhone 17, Android emulator af-standard', scenarios: '- s' }, runinfo: { stage: 'audit', platforms: both }, ranOn: { ios: {}, android: {} }, findings: [
       { id: 'X1', feature: 'N1', severity: 'critical', kind: 'backend', os: 'ios', impact: 'paying fails', text: 'POST /pay 503', status: 'blocked', note: 'needs a payment sandbox account' },
       { id: 'X2', feature: 'N2', severity: 'minor', kind: 'layout', os: 'both', text: 'chip small', status: 'open' },
       { id: 'X3', feature: 'N2', severity: 'major', kind: 'layout', os: 'android', impact: 'the list\nruns off | the edge', text: 'R4 overflow. Evidence: line1\nline2 | x', status: 'open' },
@@ -1988,12 +2223,20 @@ function selftest() {
     assert.match(r, /X4\*\* · minor · platform not recorded · /)
     assert.match(r, /- \*\*X5\*\* — reported, then checked and shown not to be a problem: its size test passes on every size/)
     r = render({ tree, groups: {}, runinfo: { stage: 'audit', platforms: { ios: { inApp: true, tested: false }, android: { inApp: false } } }, findings: [{ id: 'X1', feature: 'N1', severity: 'minor', kind: 'layout', os: 'both', text: 'chip', status: 'open' }] })
-    assert.match(r, /- \*\*No critical or major problem found\*\* in what was tested; 1 minor \(section 4\)\./)
-    assert.match(r, /iOS — in the app, not tested: no reason recorded; Android — not part of this app/, 'a missing note never prints undefined')
+    assert.match(r, /- \*\*Not tested on a device:\*\* the app did not run on a simulator or emulator in this run, so no problem is reported for it/, 'nothing ran on a device: no problem is claimed')
+    assert.match(r, /iOS — in the app, not tested: the app did not run on a device — no problem is reported for it except its build; Android — not part of this app/, 'a missing note never prints undefined')
+    assert.match(r, /not reported — no simulator or emulator showed it: X1 \(iOS and Android\)\./)
+    // the app not building for iOS is why iOS did not run: that problem is reported for iOS all the same
+    r = render({ tree, groups: {}, runinfo: { stage: 'audit', platforms: { ios: { inApp: true, tested: false, note: 'the app does not build for iOS (section 3)' }, android: { inApp: true, tested: true } } }, ranOn: { android: {} }, findings: [
+      { id: 'X1', feature: '-', severity: 'critical', kind: 'platform', os: 'ios', impact: 'the app cannot be installed on an iPhone', text: 'the app does not build for iOS at the start of the run: pod install fails', status: 'open' },
+      { id: 'X2', feature: 'N1', severity: 'major', kind: 'layout', os: 'ios', impact: 'the total is cut off', text: 'guessed from the code', status: 'open' },
+      { id: 'X3', feature: 'N1', severity: 'major', kind: 'layout', os: 'both', impact: 'the price is cut off', text: 'size test', status: 'open' }] })
+    assert.match(r, /\| X1 \| critical \| [^|]+ \| iOS \|/, 'the build failure stays, for iOS'); assert.match(r, /\| X3 \| major \| [^|]+ \| Android \|/, 'a both-platform problem reads as Android, where it was seen')
+    assert.doesNotMatch(r.split('## 8.')[0], /X2/); assert.match(r, /not reported — no simulator or emulator showed it: X2 \(iOS\)\./)
     assert.ok(!/undefined|NaN|\[object Object\]/.test(r))
     r = render({ tree, groups: {}, runinfo: { stage: 'fix' }, findings: [] })
     assert.match(r, /- \*\*No critical or major problem was found by the audit\*\*, so none needed fixing/, 'nothing to fix: never "each with a test that proves it"')
-    r = render({ tree, groups: {}, runinfo: { stage: 'fix' }, findings: [{ id: 'X1', feature: 'N1', severity: 'major', kind: 'layout', os: 'both', impact: 'the price is cut off on small phones', text: 'R4', status: 'open', pending: 'pay flow N1', fix: { cause: 'lib/a.dart:3 — fixed width', change: 'lib/a.dart:3 — Expanded', test: 'N1 fits', commit: 'abc1234' } }] })
+    r = render({ tree, groups: {}, runinfo: { stage: 'fix' }, ranOn: { ios: {}, android: {} }, findings: [{ id: 'X1', feature: 'N1', severity: 'major', kind: 'layout', os: 'both', impact: 'the price is cut off on small phones', text: 'R4', status: 'open', pending: 'pay flow N1', fix: { cause: 'lib/a.dart:3 — fixed width', change: 'lib/a.dart:3 — Expanded', test: 'N1 fits', commit: 'abc1234' } }] })
     assert.match(r, /- \*\*X1\*\* \(fixed, waiting for its device check\) — [^\n]*proof: the test `N1 fits` failed before the fix; still waiting for `pay flow N1` on a device/, 'a fix waiting for its device check never "passes now"')
     assert.match(r, /- \*\*Not finished:\*\* 1 critical or major problem in the app is not fixed yet \(X1\)/)
     r = render({ tree: { app: 'x', nodes: {} }, groups: {} })
@@ -2050,13 +2293,14 @@ function selftest() {
   assert.deepEqual(devicePids(rows, 'SIM-1', true, new Set([15])), [11, 12, 13])
   // two claimers racing for a lock whose holder exited: exactly one gets it
   const raceHome = fs.mkdtempSync(path.join(os.tmpdir(), 'race-'))
-  let twice = 0
+  const wrong = []
   for (let k = 0; k < 25; k++) {
     fs.writeFileSync(path.join(raceHome, 'devices.lock'), JSON.stringify({ project: '/p/dead', since: 't', pid: deadPid }))
     const out = sh(`for p in a b c; do APP_FACTORY_HOME="${raceHome}" APP_FACTORY_HOLDER=${process.pid} node "${process.argv[1]}" devices claim /p/$p 2>&1 & done; wait`, { encoding: 'utf8' })
-    if ((out.match(/devices claimed for/g) || []).length !== 1) twice++
+    const won = (out.match(/devices claimed for/g) || []).length
+    if (won !== 1) wrong.push(won)
   }
-  assert.equal(twice, 0, 'a dead lock was taken by more than one claimer')
+  assert.deepEqual(wrong, [], 'each race for a dead lock has exactly one winner — listed: the winners of each race that did not')
 
   // compare: a fixer's change broke what passed before; another finding's failing proof is not a regression
   const mk = (rs) => rs.map(([n, l, st], i) => [JSON.stringify({ type: 'testStart', test: { id: i + 1, name: n, suiteID: 0, line: l, url: 'file:///p/test/app_auditor_and_tester/a_test.dart' } }), JSON.stringify({ type: 'testDone', testID: i + 1, result: st, skipped: false, hidden: false })].join('\n')).join('\n')
@@ -2277,9 +2521,66 @@ function selftest() {
     assert.throws(() => run(['device-reset', 'FAKE-UDID-1234', '--platform', 'ios']), MAC ? /not one of the plugin's simulators/ : /exist only on macOS/)
     assert.equal(pidAlive(fake.pid), true, 'a process driving a device that is not the plugin\'s is never killed'); fake.kill()
   }
-  assert.deepEqual(emulatorFlags('linux'), ['-memory', '2048', '-cores', '2', '-gpu', 'swiftshader'])
-  assert.deepEqual(emulatorFlags('darwin'), ['-memory', '2048', '-cores', '2'])
-  assert.deepEqual(emulatorFlags('win32'), ['-memory', '2048', '-cores', '2'])
+  // ran on a device: only what the scripts saw — a device test result, a screen explored on a device, probe seeing the app
+  assert.deepEqual([...ranOn({ tests: { T1: { results: { widget: {}, 'ios-se': {} } } } })], ['ios'], 'a size test on the host is not a device')
+  assert.deepEqual([...ranOn({ tree: { nodes: { N1: { seen: { shot: '.pipeline/baseline/N1-android.png' } }, N2: { seen: { shot: 'x.png' } } } } })], ['android'])
+  assert.deepEqual([...ranOn({ ranOn: { android: {}, web: {} } })], ['android']); assert.deepEqual([...ranOn({ tests: { T1: { results: { widget: {} } } } })], [])
+  assert.deepEqual(shownOn({ os: 'both', text: 'x' }, new Set(['android'])), ['android']); assert.deepEqual(shownOn({ os: 'ios', text: 'x' }, new Set(['android'])), [])
+  assert.deepEqual(shownOn({ os: 'ios', text: 'the app does not build for iOS: pod install fails' }, new Set()), ['ios'], 'a build failure is reported for its platform')
+  { // the fix stage fixes what the audit saw: a problem filed for a platform that never ran is in no inbox and blocks nothing
+    const save1 = process.env.PIPELINE_DIR, d = fs.mkdtempSync(path.join(os.tmpdir(), 'ranon-')); process.env.PIPELINE_DIR = path.join(d, '.pipeline'); fs.mkdirSync(dir())
+    const st = { features: [{ id: 'N1', status: 'failing', title: 'Pay' }], handoffs: [], runinfo: { stage: 'fix' }, ranOn: { android: {} }, findings: [
+      { id: 'X1', feature: 'N1', severity: 'major', kind: 'layout', os: 'ios', text: 'iOS only, never run', status: 'open' },
+      { id: 'X2', feature: 'N1', severity: 'major', kind: 'layout', os: 'both', text: 'seen on Android', status: 'open' }] }
+    fs.writeFileSync(file(), JSON.stringify(st))
+    assert.equal(JSON.parse(run(['status'])).blocking, 1, 'only X2 blocks'); const b = run(['brief']); assert.match(b, /X2/); assert.doesNotMatch(b, /X1/)
+    st.runinfo.stage = 'audit'; fs.writeFileSync(file(), JSON.stringify(st)); assert.equal(JSON.parse(run(['status'])).blocking, 2, 'during the audit nothing is set aside — its devices have not all run yet')
+    fs.rmSync(d, { recursive: true, force: true }); process.env.PIPELINE_DIR = save1
+  }
+  // the emulator: -gpu auto on every OS (the host GPU, else software), software forced only by the user's knob
+  assert.deepEqual(emulatorFlags({}), ['-memory', '2048', '-cores', '2', '-gpu', 'auto'])
+  assert.throws(() => run(['emulator', 'af-x', '--sdk', os.tmpdir(), '--for', 'writer']), /--for android-runner \(the default\) or emulator/)
+  assert.throws(() => run(['emulator', 'Pixel_8', '--sdk', os.tmpdir()]), /only the plugin's own emulators/)
+  assert.deepEqual(emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }).slice(-2), ['-gpu', 'swiftshader_indirect'])
+  assert.throws(() => emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'auto -wipe-data' }), /must be an emulator -gpu mode/)
+  // settled: two 3 s samples in a row ≤ 50% busy; steal (the host taking the CPU) counts as busy
+  assert.equal(cpuBusy('cpu  100 0 100 800 0 0 0 0 0 0', 'cpu  150 0 150 900 0 0 0 0 0 0'), 50)
+  assert.equal(cpuBusy('cpu  0 0 0 0 0 0 0 0', 'cpu  10 0 10 20 0 0 0 60 0 0'), 80, 'steal is busy')
+  assert.equal(cpuBusy('cpu  0 0 0 0 0 0 0 0', 'cpu  0 0 0 50 50 0 0 0'), 0, 'iowait is idle')
+  { let t = 0; const seq = [95, 80, 40, 70, 30, 20, 10], clock = () => t, sample = () => { t += 3000; return seq.shift() }
+    assert.deepEqual(settleLoop(sample, 180, clock), { settled: true, seconds: 18, busy: [95, 80, 40, 70, 30, 20] }) }
+  { let t = 0; assert.deepEqual(settleLoop(() => { t += 3000; return 90 }, 9, () => t), { settled: false, seconds: 9, busy: [90, 90, 90] }, 'never settled: it goes on after maxS') }
+  // Android's dialogs: the focused window names the process (taken from a real emulator's dumpsys window and uiautomator dump)
+  assert.deepEqual(systemDialog('  mCurrentFocus=Window{47bbcea u0 Application Not Responding: com.livestreetview.live_street_view}\n  mFocusedApp=ActivityRecord{a41604e u0 com.google.android.permissioncontroller/.GrantPermissionsActivity t9}'), { kind: 'not responding', process: 'com.livestreetview.live_street_view' })
+  assert.deepEqual(systemDialog('mCurrentFocus=Window{1a2b u0 Application Error: com.android.systemui}'), { kind: 'stopped', process: 'com.android.systemui' })
+  assert.equal(systemDialog('mCurrentFocus=Window{5c u0 com.example.app/com.example.app.MainActivity}'), null)
+  const dump = '<node index="0" text="Close app" resource-id="android:id/aerr_close" class="android.widget.Button" package="android" clickable="true" bounds="[70,1138][1010,1264]" /><node index="1" text="Wait" resource-id="android:id/aerr_wait" class="android.widget.Button" package="android" clickable="true" bounds="[70,1264][1010,1390]" />'
+  assert.deepEqual(buttonCenter(dump, 'android:id/aerr_wait'), [540, 1327]); assert.deepEqual(buttonCenter(dump, 'android:id/aerr_close'), [540, 1201]); assert.equal(buttonCenter(dump, 'android:id/aerr_mute'), null)
+  assert.ok(appFocused('  mCurrentFocus=Window{d2177ff u0 com.example.app/com.example.app.MainActivity}', 'com.example.app'))
+  assert.ok(!appFocused('mCurrentFocus=Window{1 u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}', 'com.example.app') && !appFocused('mCurrentFocus=Window{1 u0 com.example.application/.Main}', 'com.example.app') && !appFocused('mCurrentFocus=Window{1 u0 Application Not Responding: com.example.app}', 'com.example.app'))
+  assert.throws(() => run(['wait-app', 'emulator-5554', '--platform', 'android']), /wait-app <udid\|serial> --platform ios\|android --app <id>/)
+  assert.equal(whose('com.example.app', 'com.example.app'), 'app'); assert.equal(whose('com.example.app:remote', 'com.example.app'), 'app')
+  assert.equal(whose('com.android.systemui', 'com.example.app'), 'other'); assert.equal(whose('com.example.application', 'com.example.app'), 'other')
+  // the AVD's system image, as sdkmanager names it — an older AVD from the Play Store image is made again
+  assert.equal(avdImageOf('hw.cpu.ncore=2\nimage.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n'), 'system-images;android-35;google_apis_playstore;x86_64')
+  assert.equal(avdImageOf('image.sysdir.1 = system-images\\android-35\\google_apis\\x86_64\\\r\n'), 'system-images;android-35;google_apis;x86_64'); assert.equal(avdImageOf('hw.lcd.density=420'), '')
+  { const h = fs.mkdtempSync(path.join(os.tmpdir(), 'avdhome-')), xdg = path.join(h, '.config'), at = path.join(xdg, '.android', 'avd')
+    fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(at, 'af-standard.ini'), 'path=x')
+    assert.equal(avdDir('af-standard', { XDG_CONFIG_HOME: xdg }, h), at, 'avdmanager under XDG_CONFIG_HOME: found there, not in ~/.android/avd')
+    assert.equal(avdDir('af-standard', {}, h), at, 'the XDG default ~/.config too')
+    assert.equal(avdDir('af-other', { XDG_CONFIG_HOME: xdg }, h), null)
+    fs.rmSync(h, { recursive: true, force: true }) }
+  // CPU: while an emulator runs, writers ≤ cores − 3 per emulator (at least 1), and never more than memory allows
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).count, 5)
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 4, emulators: 1 }).count, 1)
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 2, emulators: 1 }).count, 1, 'at least one')
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 0 }).count, 52, 'no emulator: memory decides')
+  assert.equal(capacityFor('writer', 3500, 99, [], { cores: 32, emulators: 1 }).count, 2, 'memory still caps it')
+  assert.match(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).coresBasis, /8 cores − 3 for each of 1 running emulator\(s\) = 5/)
+  assert.equal(runningEmulators([{ exe: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64', cmd: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd af-standard -memory 2048' }, { exe: 'C:\\sdk\\emulator\\qemu\\windows-x86_64\\qemu-system-x86_64.exe', cmd: 'qemu-system-x86_64.exe -avd af-standard' }, { exe: '/sdk/emulator/qemu/qemu-system-aarch64', cmd: 'qemu-system-aarch64 -avd Pixel_8' }, { exe: '/usr/bin/vim', cmd: 'vim -avd af-x' }]), 2, 'only the plugin\'s af-… emulators')
+  // flutter commands run at low priority (nice -n 10) on every OS — under Git Bash on Windows too — so the emulator is served first
+  { const mine = os.getPriority(), niced = +sh(`nice -n 10 "${process.execPath}" -e "console.log(require('os').getPriority())"`, { encoding: 'utf8' }).trim()
+    assert.ok(niced > mine, `nice lowers the priority below the caller's: caller ${mine}, under nice ${niced}`) }
   return 'selftest ok'
 }
 
@@ -2289,7 +2590,7 @@ if (direct) try {
   const argv = process.argv.slice(2)
   // Device commands never write state and can take minutes (device-reset waits for a boot): outside the write lock,
   // which other writers take over after 30 s.
-  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
+  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'wait-app', 'app-restart', 'device-reset', 'emulator', 'settle', 'avd-image', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
 } catch (e) {
   console.error(`pipeline: ${e.message}`)
   process.exit(1)

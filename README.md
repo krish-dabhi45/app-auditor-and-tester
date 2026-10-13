@@ -71,12 +71,14 @@ Then, in a new Claude Code chat in that app: `/app-auditor-and-tester:test-app`.
 | `templates/flutter/test/fits_screen.dart` | The size-matrix test (no `AppKeys` needed) |
 | `templates/flutter/test/template_check_test.dart` | 49-test proof it passes correct layouts and fails broken ones |
 | `scripts/pipeline.mjs` | The only writer of `.pipeline/`: tree, findings, locks, memory measurement, the report |
-| `scripts/simulate.mjs` | The workflow against fake agents: 38 scenarios, 134 checks |
+| `scripts/simulate.mjs` | The workflow against fake agents: 38 scenarios, 143 checks |
 | `scripts/screen-diff.mjs` (+`.swift`, `png.mjs`) | Before/after screenshot comparison |
 | `scripts/firewall.mjs`, `redact.mjs` | Output-size and API-key-redaction hook |
 | `scripts/guard.mjs` | Blocks commands that can crash, hang or power off the computer |
 | `scripts/memcheck.mjs` | Checks the memory figures below against the OS's own numbers |
 | `.github/workflows/memory.yml` | Runs `memcheck.mjs` + every self-test on real Linux/Windows/macOS runners |
+| `scripts/emucheck.mjs` | Runs the Android emulator the plugin's way and counts "isn't responding" (ANR) events, before vs after |
+| `.github/workflows/emulator.yml` | Runs `emucheck.mjs` on a Linux runner with KVM: v0.15's setup, this one, and this one on 1 CPU |
 | `scripts/notify.mjs`, `hooks/hooks.json` | Desktop notification when Claude needs you |
 | `scripts/run-report.mjs`, `scripts/configure.mjs` | Run measurement; this machine's paths |
 
@@ -88,7 +90,7 @@ Before each parallel step, `pipeline.mjs capacity` divides what's free (minus 1 
 
 ## What has and has not been proven
 
-- **Checked:** `node scripts/simulate.mjs` (38 scenarios, 134 checks, 0 failures: Linux without KVM, uncommitted work stashed, a platform that won't build, busy devices, fix stage with no device, re-running only what changed, parallel explorers/fixers, a dead setup, runs that must not finish as "done"); `node scripts/pipeline.mjs selftest` (tree validation, lock races, JSON-report parsing, lint rules, the audit gate, the report's sections); the size-matrix template in a scratch Flutter 3.38.5 app (49 tests: correct layouts pass on every size/scale, 6 broken ones fail with the right reason); `claude plugin validate --strict`.
+- **Checked:** `node scripts/simulate.mjs` (38 scenarios, 143 checks, 0 failures: Linux without KVM, uncommitted work stashed, a platform that won't build, busy devices, fix stage with no device, re-running only what changed, parallel explorers/fixers, a dead setup, runs that must not finish as "done"); `node scripts/pipeline.mjs selftest` (tree validation, lock races, JSON-report parsing, lint rules, the audit gate, the report's sections); the size-matrix template in a scratch Flutter 3.38.5 app (49 tests: correct layouts pass on every size/scale, 6 broken ones fail with the right reason); `claude plugin validate --strict`.
 - **Linux (Ubuntu 24.04, container):** install script, Flutter/Node/Android-SDK setup, `flutter build apk`, all self-tests — fixed Java detection, a stale reinstall, Claude Code not found via its own installer or VS Code Remote, Node 18 being too old for mobile-mcp. Not tested: booting the emulator (no KVM in the container).
 - **Not yet run on a real app or device:** 3 simulators driven at once through mobile-mcp; flow tests without `AppKeys` finding elements reliably in an arbitrary app; concurrent `flutter test` writers on one 8 GB Mac; on-device dark mode/airplane mode/permission-revoke commands (documented, not yet run here).
 - **Found while forking app-factory 0.26.0 (fixed here, not there):** `device-reset`/`stale` running inside the 30-second write lock (now outside it); `affected <base>` without `--root` always failing; `cleanup --done` deleting any `qa-r*` branch including a user's; parallel counts taken from the wrong agent.

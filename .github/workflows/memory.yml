@@ -6,7 +6,7 @@
 name: memory
 on:
   push:
-    branches: [ci-memory]
+    branches: [ci-memory, ci-emulator]
   workflow_dispatch:
 permissions:
   contents: write
@@ -58,7 +58,7 @@ jobs:
           merge-multiple: true
       - name: commit the results to ci-memory-results
         run: |
-          mkdir r && cp results/* r/ 2>/dev/null; cd r
+          mkdir r && { cp results/* r/ 2>/dev/null || echo "no results were uploaded"; }; cd r
           echo "${{ github.sha }}" > source-commit
           echo "${{ needs.check.result }}" > check-result
           git init -q && git add -A
