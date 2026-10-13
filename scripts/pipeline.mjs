@@ -1593,6 +1593,10 @@ function selftest() {
   // the self-test's shell commands run in bash on every OS — the plugin runs under Git Bash on Windows; cmd.exe would keep
   // single quotes as part of an argument (`git branch --list 'qa-r*'`) and has no `for … & done`
   const sh = (c, o = {}) => execSync(c, { shell: 'bash', ...o })
+  // project paths in the lock tests are /p/…; on Windows they resolve to <drive>:\p\…, spelled back here so one expected
+  // message holds on every OS
+  const unwin = (s) => String(s).replace(/[A-Za-z]:\\p((?:\\[\w.-]+)*)/g, (m, r) => `/p${r.replace(/\\/g, '/')}`)
+  const runP = (args) => { try { return unwin(run(args)) } catch (e) { e.message = unwin(e.message); throw e } }
   process.env.PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-'))
   assert.equal(run(['init', 'PRD.md']), 'ok: new run')
   assert.match(run(['init', 'PRD.md']), /^reset: the previous attempt stopped before its baseline commit, so it left nothing to keep — not continued; cleared \d+ leftover file\/worktree\/branch; starting fresh$/, 'no baseline recorded (an early stop, or an older plugin version) — never trusted, always cleared')
@@ -2069,12 +2073,12 @@ function selftest() {
   assert.equal(claudePid(50, (p) => winPs[p] || ''), 40, 'Windows: claude.exe'); assert.equal(claudePid(50, (p) => macApp[p] || ''), null, 'the Claude desktop app is not Claude Code')
   const lockHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lockhome-')), oldHome = process.env.APP_FACTORY_HOME
   process.env.APP_FACTORY_HOME = lockHome
-  process.env.APP_FACTORY_HOLDER = String(deadPid); run(['devices', 'claim', '/p/dead'])
+  process.env.APP_FACTORY_HOLDER = String(deadPid); runP(['devices', 'claim', '/p/dead'])
   process.env.APP_FACTORY_HOLDER = String(process.pid)
-  assert.match(run(['devices', 'claim', '/p/live']), /claimed for \/p\/live — taken over from \/p\/dead \(Claude Code process \d+, exited\)/)
-  assert.throws(() => run(['devices', 'claim', '/p/other']), /in use by \/p\/live since .* its Claude Code process \d+ is still running/)
+  assert.match(runP(['devices', 'claim', '/p/live']), /claimed for \/p\/live — taken over from \/p\/dead \(Claude Code process \d+, exited\)/)
+  assert.throws(() => runP(['devices', 'claim', '/p/other']), /in use by \/p\/live since .* its Claude Code process \d+ is still running/)
   fs.writeFileSync(path.join(lockHome, 'devices.lock'), JSON.stringify({ project: '/p/old', since: 't' })) // written by app-factory: no pid
-  assert.throws(() => run(['devices', 'claim', '/p/other']), /no process recorded, so it cannot be checked/)
+  assert.throws(() => runP(['devices', 'claim', '/p/other']), /no process recorded, so it cannot be checked/)
   if (oldHome === undefined) delete process.env.APP_FACTORY_HOME; else process.env.APP_FACTORY_HOME = oldHome
   delete process.env.APP_FACTORY_HOLDER
 
@@ -2100,17 +2104,17 @@ function selftest() {
   const busy = fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')
   assert.match(busy, /\| test-a \| .* \| .* \| 20 min \|/) // 14:00→14:20 counted; 14:30→15:30 (60 min) is an interruption
   assert.match(busy, /\| test-b \| .* \| .* \| 10 min \|/)
-  assert.throws(() => run(['timing', 'start']), /timing start <stage>/)
+  assert.throws(() => runP(['timing', 'start']), /timing start <stage>/)
 
   // devices: one machine-wide lock; the same project may claim again; another project is refused; only the holder releases
   process.env.APP_FACTORY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'afhome-'))
-  assert.equal(run(['devices', 'status']), 'free')
-  assert.match(run(['devices', 'claim', '/p/a']), /devices claimed for \/p\/a/)
-  assert.match(run(['devices', 'claim', '/p/a']), /already held by \/p\/a/)
-  assert.throws(() => run(['devices', 'claim', '/p/b']), /in use by \/p\/a since/)
-  assert.throws(() => run(['devices', 'release', '/p/b']), /held by \/p\/a, not \/p\/b/)
-  assert.match(run(['devices', 'release', '/p/a']), /released by \/p\/a/)
-  assert.match(run(['devices', 'claim', '/p/b']), /claimed for \/p\/b/)
+  assert.equal(runP(['devices', 'status']), 'free')
+  assert.match(runP(['devices', 'claim', '/p/a']), /devices claimed for \/p\/a/)
+  assert.match(runP(['devices', 'claim', '/p/a']), /already held by \/p\/a/)
+  assert.throws(() => runP(['devices', 'claim', '/p/b']), /in use by \/p\/a since/)
+  assert.throws(() => runP(['devices', 'release', '/p/b']), /held by \/p\/a, not \/p\/b/)
+  assert.match(runP(['devices', 'release', '/p/a']), /released by \/p\/a/)
+  assert.match(runP(['devices', 'claim', '/p/b']), /claimed for \/p\/b/)
 
   // cleanup: deletes the run's leftovers only; keeps source, state and unknown files; devices only with the lock
   const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'clean-'))
@@ -2121,42 +2125,42 @@ function selftest() {
   g('git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm base')
   g(`git worktree add -q "${proj}.worktrees/ui" -b qa-r1-2`); g('git branch qa-release-2.0') // a runner branch, and a user's own
   for (const f of ['build/ios/x', '.dart_tool/flutter_build/y', 'coverage/lcov.info', '.pipeline/probe-backup/a.dart', '.pipeline/screenshots/s.png', '.pipeline/state.json', 'lib/view.dart.bak', 'notes.txt']) put(f)
-  assert.match(run(['cleanup', proj]), /cleanup: freed/) // not done: evidence stays
+  assert.match(runP(['cleanup', proj]), /cleanup: freed/) // not done: evidence stays
   assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')) && /qa-r1-2/.test(sh("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' })))
-  assert.match(run(['cleanup', proj, '--done']), /cleanup: freed .* — deleted \d+ item/)
+  assert.match(runP(['cleanup', proj, '--done']), /cleanup: freed .* — deleted \d+ item/)
   for (const f of ['build', '.dart_tool', 'coverage', '.pipeline/probe-backup', 'lib/view.dart.bak']) assert.ok(!fs.existsSync(path.join(proj, f)), `${f} should be gone`)
   assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')), 'screenshots stay: TESTCASES.md links to them as evidence')
   assert.ok(!fs.existsSync(`${proj}.worktrees`), 'worktree folder should be gone')
   for (const f of ['lib/main.dart', '.pipeline/state.json', 'notes.txt']) assert.ok(fs.existsSync(path.join(proj, f)), `${f} should stay`)
   assert.equal(sh("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' }).trim(), 'qa-release-2.0') // the user's branch stays
   assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /## Cleanup[\s\S]*notes.txt — untracked and not a known leftover/)
-  run(['cleanup', proj, '--devices']) // the device lock is held by /p/b (above): no device may be touched
-  assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /device lock is held by \/p\/b, not by this project; none deleted/)
+  runP(['cleanup', proj, '--devices']) // the device lock is held by /p/b (above): no device may be touched
+  assert.match(unwin(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8')), /device lock is held by \/p\/b, not by this project; none deleted/)
 
   // stop / resume: frees the locks and records the stop; resume takes them back; the stop time is not "questions"
   process.env.APP_FACTORY_NO_DEVICES = '1'
   process.env.PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-stop-'))
   process.env.APP_FACTORY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'afhome-stop-'))
-  run(['init', 'PRD.md'])
+  runP(['init', 'PRD.md'])
   T('2026-10-05T10:00:00Z', ['timing', 'start', 'build'])
-  run(['claim'])
-  run(['devices', 'claim', '/p/s'])
+  runP(['claim'])
+  runP(['devices', 'claim', '/p/s'])
   const st = T('2026-10-05T10:30:00Z', ['stop', '/p/s', '--run', 'wf_abc123'])
   assert.match(st, /device lock released/)
   assert.match(st, /run lock released/)
   assert.ok(!fs.existsSync(lock()))
-  assert.equal(run(['devices', 'status']), 'free')
-  assert.match(run(['timing']), /^stopped by the user · elapsed 30 min · working 30 min/)
-  assert.throws(() => run(['devices', 'claim', '/p/other']) && run(['resume', '/p/s']), /in use by \/p\/other/) // another project took the devices: resume refused…
+  assert.equal(runP(['devices', 'status']), 'free')
+  assert.match(runP(['timing']), /^stopped by the user · elapsed 30 min · working 30 min/)
+  assert.throws(() => runP(['devices', 'claim', '/p/other']) && runP(['resume', '/p/s']), /in use by \/p\/other/) // another project took the devices: resume refused…
   assert.ok(!fs.existsSync(lock())) // …and the run lock is not left behind
-  run(['devices', 'release', '/p/other'])
+  runP(['devices', 'release', '/p/other'])
   assert.equal(T('2026-10-05T11:30:00Z', ['resume', '/p/s']), 'resumed: run lock taken, devices claimed; relaunch workflow run wf_abc123')
   assert.ok(fs.existsSync(lock()))
-  assert.match(run(['devices', 'status']), /in use by \/p\/s/)
+  assert.match(runP(['devices', 'status']), /in use by \/p\/s/)
   assert.match(T('2026-10-05T12:00:00Z', ['timing']), /^running · elapsed 2 h 0 min · working 1 h 0 min · paused for questions 0 min · stopped by the user 1 h 0 min/)
-  assert.throws(() => run(['resume', '/p/s']), /not stopped with `stop`/)
-  run(['devices', 'release', '/p/s']); run(['devices', 'claim', '/p/x'])
-  assert.match(run(['stop', '/p/s']), /devices left alone — they are held by \/p\/x/)
+  assert.throws(() => runP(['resume', '/p/s']), /not stopped with `stop`/)
+  runP(['devices', 'release', '/p/s']); runP(['devices', 'claim', '/p/x'])
+  assert.match(runP(['stop', '/p/s']), /devices left alone — they are held by \/p\/x/)
   // stale: a run that prints, finishes, hangs, or loses its app or device
   const log = '00:00 +0: loading /p/integration_test/a_test.dart\nRunning Xcode build...\nXcode build done. 24.0s\n00:41 +0: F1 First launch N1\n'
   assert.equal(staleOf(log, 3, true, true).state, 'running')
