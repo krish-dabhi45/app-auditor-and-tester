@@ -1322,7 +1322,7 @@ function settle(adb, serial, maxS) {
   return settleLoop(() => { const l = run1(adb, ['-s', serial, 'shell', 'head -n 1 /proc/stat; sleep 3; head -n 1 /proc/stat'], { timeout: 20000 }).split('\n').filter((x) => x.startsWith('cpu ')); return l.length === 2 ? cpuBusy(l[0], l[1]) : null }, maxS)
 }
 // what draws the emulator's screen: the GPU's name, or SwiftShader (software, on the CPU)
-const renderer = (adb, serial) => (run1(adb, ['-s', serial, 'shell', 'dumpsys SurfaceFlinger | grep -m 1 GLES'], { timeout: 30000 }).trim().replace(/^GLES:\s*/, '') || 'unknown')
+const renderer = (adb, serial) => (run1(adb, ['-s', serial, 'shell', "dumpsys SurfaceFlinger | grep -m 1 '^GLES:'"], { timeout: 30000 }).trim().replace(/^GLES:\s*/, '') || 'unknown')
 const runningSerial = (sdk, avd) => run1(sdkTool(sdk, 'adb'), ['devices'], { timeout: 15000 }).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd) || ''
 // A child started detached and never waited on stays a zombie once it exits: "exited" is gone or Z (POSIX); gone (Windows)
 const exited = (pid) => (process.platform === 'win32' ? !pidAlive(pid) : /^(Z|$)/.test(run1('ps', ['-o', 'stat=', '-p', String(pid)]).trim()))
