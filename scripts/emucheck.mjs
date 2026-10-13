@@ -14,7 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { capacityFor, freeMB, systemDialog, emulatorFlags } from './pipeline.mjs'
+import { capacityFor, freeMB, systemDialog, emulatorFlags, avdDir } from './pipeline.mjs'
 
 const arg = (k) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : null }
 const config = arg('--config'), avd = arg('--avd'), apk = arg('--apk'), pkg = arg('--pkg'), appDir = arg('--app'), out = arg('--out')
@@ -35,7 +35,7 @@ const t0 = Date.now()
 if (config === 'before') {
   // its own output kept (the workflow uploads it); up to 600 s — v0.15 gave up at 300 s, so a later boot is a failed start there
   const fd = fs.openSync(path.join(os.homedir(), '.app-factory-before-emulator.log'), 'w')
-  spawn(path.join(sdk, 'emulator', 'emulator'), ['-avd', avd, '-memory', '2048', '-cores', '2', '-gpu', 'swiftshader', '-no-snapshot-save', '-no-audio'], { detached: true, stdio: ['ignore', fd, fd] }).unref()
+  spawn(path.join(sdk, 'emulator', 'emulator'), ['-avd', avd, '-memory', '2048', '-cores', '2', '-gpu', 'swiftshader', '-no-snapshot-save', '-no-audio'], { detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, ANDROID_AVD_HOME: avdDir(avd) || '' } }).unref()
   let seenAt = null
   while (!serial && Date.now() - t0 < 600000) {
     await sleep(2000)

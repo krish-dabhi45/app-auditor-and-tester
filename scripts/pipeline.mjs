@@ -406,9 +406,8 @@ function cleanup(a) {
         ;(still ? kept : gone).push(still ? `simulator ${d.name} — delete failed` : [`simulator ${d.name}`, k, 'plugin test device'])
       }
       if (sdk && fs.existsSync(sdk)) {
-        const home = path.join(os.homedir(), '.android', 'avd')
-        for (const n of run1(sdkTool(sdk, 'emulator'), ['-list-avds']).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('af-'))) {
-          const k = kb(path.join(home, `${n}.avd`))
+        for (const n of ownAvds()) {
+          const home = avdDir(n), k = kb(path.join(home, `${n}.avd`))
           // a .bat needs a shell on Windows (Node refuses to start one without it)
           run1(sdkTool(sdk, 'avdmanager'), ['delete', 'avd', '-n', n], { input: '\n', stdio: ['pipe', 'pipe', 'ignore'], shell: process.platform === 'win32', env: { ...process.env, ...(java ? { JAVA_HOME: java } : {}) } })
           const still = fs.existsSync(path.join(home, `${n}.avd`))
@@ -1329,7 +1328,8 @@ const exited = (pid) => (process.platform === 'win32' ? !pidAlive(pid) : /^(Z|$)
 // driver it cannot use) is started once more with software rendering.
 function bootEmulator(sdk, avd, extra = []) {
   const logf = path.join(path.dirname(costsFile()), `emulator-${avd}.log`); fs.mkdirSync(path.dirname(logf), { recursive: true })
-  const start = (env) => { const fd = fs.openSync(logf, 'w'), p = spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, ...extra, '-no-snapshot-save', '-no-audio', ...emulatorFlags(env)], { detached: true, stdio: ['ignore', fd, fd] }); p.unref(); fs.closeSync(fd); return p }
+  const dirOf = avdDir(avd), avdEnv = dirOf ? { ANDROID_AVD_HOME: dirOf } : {}
+  const start = (env) => { const fd = fs.openSync(logf, 'w'), p = spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, ...extra, '-no-snapshot-save', '-no-audio', ...emulatorFlags(env)], { detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, ...avdEnv } }); p.unref(); fs.closeSync(fd); return p }
   const tail = () => { try { return fs.readFileSync(logf, 'utf8').trim().split('\n').slice(-5).join(' | ') } catch { return '' } }
   const t0 = Date.now()
   let p = start(process.env), soft = false, serial = ''
@@ -1369,7 +1369,15 @@ function emulatorCmd(a) {
 // The system image an AVD was made from, as sdkmanager names it — config.ini's image.sysdir.1
 // (system-images/android-35/google_apis/x86_64/ → system-images;android-35;google_apis;x86_64); "" when there is none
 export const avdImageOf = (configIni) => { const m = String(configIni).match(/^image\.sysdir\.1\s*=\s*(.+)$/m); return m ? m[1].trim().replace(/[\\/]+$/, '').split(/[\\/]+/).join(';') : '' }
-const avdHomeDir = () => process.env.ANDROID_AVD_HOME || path.join(process.env.ANDROID_USER_HOME || path.join(os.homedir(), '.android'), 'avd')
+// Where AVDs live. avdmanager (cmdline-tools) writes them under $XDG_CONFIG_HOME/.android/avd when XDG_CONFIG_HOME is set
+// (GitHub's Linux runners, some Linux desktops), while the emulator only looks in $ANDROID_AVD_HOME, $ANDROID_SDK_HOME/avd
+// and ~/.android/avd ("Unknown AVD name"). The folder that holds <avd>.ini is the one — given to the emulator as ANDROID_AVD_HOME.
+export const avdHomes = (env = process.env, home = os.homedir()) => [...new Set([env.ANDROID_AVD_HOME, env.ANDROID_USER_HOME && path.join(env.ANDROID_USER_HOME, 'avd'),
+  env.ANDROID_SDK_HOME && path.join(env.ANDROID_SDK_HOME, 'avd'), path.join(home, '.android', 'avd'), env.XDG_CONFIG_HOME && path.join(env.XDG_CONFIG_HOME, '.android', 'avd'),
+  path.join(home, '.config', '.android', 'avd')].filter(Boolean))]
+export const avdDir = (avd, env, home) => avdHomes(env, home).find((d) => fs.existsSync(path.join(d, `${avd}.ini`))) || null
+// the plugin's own AVDs (af-…), wherever avdmanager put them
+const ownAvds = () => [...new Set(avdHomes().flatMap((d) => { try { return fs.readdirSync(d).filter((f) => /^af-.*\.ini$/.test(f)).map((f) => f.slice(0, -4)) } catch { return [] } }))]
 
 function deviceReset(a) {
   const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
@@ -1438,7 +1446,7 @@ function run([cmd, ...a]) {
   if (cmd === 'device-reset') return deviceReset(a)
   if (cmd === 'emulator') return emulatorCmd(a)
   if (cmd === 'settle') { const sdk = optOf(a)('--sdk') || findTools().androidSdk; if (!a[0] || !sdk) throw new Error('settle <serial> [--sdk <dir>]'); return JSON.stringify(settle(sdkTool(sdk, 'adb'), a[0])) }
-  if (cmd === 'avd-image') { if (!a[0]) throw new Error('avd-image <avd>'); try { return avdImageOf(fs.readFileSync(path.join(avdHomeDir(), `${a[0]}.avd`, 'config.ini'), 'utf8')) } catch { return '' } }
+  if (cmd === 'avd-image') { if (!a[0]) throw new Error('avd-image <avd>'); try { return avdImageOf(fs.readFileSync(path.join(avdDir(a[0]), `${a[0]}.avd`, 'config.ini'), 'utf8')) } catch { return '' } }
   if (cmd === 'make-room') return makeRoom(a)
   if (cmd === 'capacity') return capacity(a)
   if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
@@ -2438,6 +2446,12 @@ function selftest() {
   // the AVD's system image, as sdkmanager names it — an older AVD from the Play Store image is made again
   assert.equal(avdImageOf('hw.cpu.ncore=2\nimage.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n'), 'system-images;android-35;google_apis_playstore;x86_64')
   assert.equal(avdImageOf('image.sysdir.1 = system-images\\android-35\\google_apis\\x86_64\\\r\n'), 'system-images;android-35;google_apis;x86_64'); assert.equal(avdImageOf('hw.lcd.density=420'), '')
+  { const h = fs.mkdtempSync(path.join(os.tmpdir(), 'avdhome-')), xdg = path.join(h, '.config'), at = path.join(xdg, '.android', 'avd')
+    fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(at, 'af-standard.ini'), 'path=x')
+    assert.equal(avdDir('af-standard', { XDG_CONFIG_HOME: xdg }, h), at, 'avdmanager under XDG_CONFIG_HOME: found there, not in ~/.android/avd')
+    assert.equal(avdDir('af-standard', {}, h), at, 'the XDG default ~/.config too')
+    assert.equal(avdDir('af-other', { XDG_CONFIG_HOME: xdg }, h), null)
+    fs.rmSync(h, { recursive: true, force: true }) }
   // CPU: while an emulator runs, writers ≤ cores − 3 per emulator (at least 1), and never more than memory allows
   assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).count, 5)
   assert.equal(capacityFor('writer', 64000, 99, [], { cores: 4, emulators: 1 }).count, 1)

@@ -59,6 +59,7 @@ jobs:
           "$bin/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null
           echo no | "$bin/avdmanager" create avd -n af-ci -k "$IMAGE" -d medium_phone --force
           "$ANDROID_HOME/emulator/emulator" -accel-check
+          ls -d ~/.android/avd/af-ci.ini ~/.config/.android/avd/af-ci.ini "$XDG_CONFIG_HOME/.android/avd/af-ci.ini" 2>&1 || true
       - name: the test app, and one test writer's CPU
         run: |
           flutter create --org com.afci --project-name emuapp "$RUNNER_TEMP/emuapp" > /dev/null
