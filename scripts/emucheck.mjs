@@ -163,6 +163,7 @@ if (config === 'after') {
   for (let k = 0; k < 2 && !s; k++) { adb('shell', 'am', 'start', '-n', `${pkg}/.MainActivity`, '--ez', 'crash', 'true'); s = await dialogFor(30000, 'stopped') }
   pr = s ? probe(pkg) : null
   check('probe: the app\'s "has stopped" dialog closed, reported as a crash (critical)', s && s.kind === 'stopped' && pr && pr.state === 'stopped' && pr.dialog.whose === 'app' && pr.dialog.cleared && /critical finding --kind crash/.test(pr.next), { dialog: s, probe: pr })
+  adb('shell', 'am', 'force-stop', pkg); await dialogFor(20000, 'none') // the frozen app's leftover dialogs answered first
   const quiet = JSON.parse(pipe('probe', serial, '--platform', 'android', '--app', pkg, '--sdk', sdk))
   check('probe with no dialog: the usual facts, no dialog', !quiet.dialog && quiet.device === true, quiet)
 }

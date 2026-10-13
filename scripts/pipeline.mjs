@@ -938,8 +938,9 @@ function answerDialog(adb, dev, app) {
   const button = d.kind === 'not responding' ? ['android:id/aerr_wait', 'Wait'] : ['android:id/aerr_close', 'Close app']
   const xy = buttonCenter(run1(adb, ['-s', dev, 'shell', 'uiautomator dump /sdcard/af-dialog.xml >/dev/null 2>&1; cat /sdcard/af-dialog.xml'], { timeout: 30000 }), button[0])
   if (xy) run1(adb, ['-s', dev, 'shell', 'input', 'tap', String(xy[0]), String(xy[1])], { timeout: 15000 })
+  // up to 15 s: on a slow emulator a closed "has stopped" dialog took over 5 s to go (CI, 2 cores)
   let cleared = false
-  for (let i = 0; i < 5 && !cleared; i++) { sleepMs(1000); cleared = !focus() }
+  for (let i = 0; i < 15 && !cleared; i++) { sleepMs(1000); cleared = !focus() }
   return { ...d, whose: whose(d.process, app), answered: xy ? button[1] : null, cleared, log }
 }
 const dialogNext = (d, dev) => !d.cleared ? `the dialog could not be answered (${d.answered ? 'it stayed after the tap' : 'its button was not found'}) — \`app-restart\`, then \`device-reset\` if it is still there; never a finding by itself`
