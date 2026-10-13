@@ -19,7 +19,7 @@ async function sim(name, args, over = {}) {
   const def = (label) => {
     if (label === 'setup') return fix ? FIX_SETUP : SETUP
     if (label === 'map') return { nodes: 4, branches: BR(2), blocked: [] }
-    if (label === 'devices') return { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 }
+    if (label === 'devices') return { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 }
     if (/^explore \d/.test(label)) return { seen: 2, missed: [], added: [], filed: [] }
     if (label.startsWith('consistency ios') || label === 'consistency android') return { compared: 2, regressions: [], table: 'N1: 0 regions — ok' }
     if (label === 'test-quality probes') return { probed: ['b1: lib/a.dart:3 → N1 fits failed'], weak: [], rewritten: [] }
@@ -121,7 +121,7 @@ show(x); check(!x.calls.includes('devices') && x.calls.includes('map') && x.call
 x = await sim('audit: devices busy → goes on without devices', undefined, { setup: { ...SETUP, devicesClaimed: false } })
 show(x); check(!x.calls.includes('devices') && x.calls.includes('write b2') && !x.calls.some((c) => /^test |^explore \d|^senior QA/.test(c)) && /in use by another project's run/.test(x.prompts['audit report + close']) && x.res.done === true, 'nothing waits for the devices; the report says device testing did not run and why')
 
-x = await sim('audit: the iPhone SE simulator cannot be made → goes on with the other iPhones', undefined, { devices: { ios: { standard: 'S1', small: '', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 } })
+x = await sim('audit: the iPhone SE simulator cannot be made → goes on with the other iPhones', undefined, { devices: { ios: { standard: 'S1', small: '', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(x.calls.includes('test r1 iOS runner 2') && !x.calls.includes('test r1 iOS runner 3') && /iPhone SE: its simulator could not be found or created/.test(x.prompts['audit report + close']) && /found or created[^]*return "" for it and go on — never wait/.test(x.prompts.devices), 'two runners, the missing size is in the report')
 
 x = await sim('audit: setup dies → the locks it may hold are released', undefined, { setup: null })
@@ -130,32 +130,35 @@ show(x); check(x.calls.join() === 'setup,release' && /devices release "\$\(pwd\)
 x = await sim('audit: no tree → locks released, stops', undefined, { map: { nodes: 0, branches: [], blocked: [] } })
 show(x); check(x.calls.includes('release') && !x.calls.some((c) => c.startsWith('explore')) && x.res.aborted, 'releases the locks and stops before exploring')
 
-x = await sim('audit: five branches → at most three writers at once', undefined, { map: { nodes: 5, branches: BR(5), blocked: ['N5'] }, 'explore setup': { freeMemoryMB: 6000 } })
-show(x); check(x.maxWriters === 3 && x.calls.filter((c) => c.startsWith('write ')).length === 5, 'all five branches get tests, never more than three writers at once')
+x = await sim('audit: five branches → at most three writers at once', undefined, { map: { nodes: 5, branches: BR(5), blocked: ['N5'] }, 'explore setup': { writerSlots: 3 } })
+show(x); check(x.maxWriters === 3 && x.calls.filter((c) => c.startsWith('write ')).length === 5, 'three writers fit: all five branches get tests, three at a time')
 
-x = await sim('audit: low memory with the devices up → one writer at a time', undefined, { map: { nodes: 5, branches: BR(5), blocked: [] }, 'explore setup': { freeMemoryMB: 1800 } })
-show(x); check(x.maxWriters === 1 && x.calls.filter((c) => c.startsWith('write ')).length === 5 && x.logs.some((l) => /test writers: 1 at once \(free memory 1800 MB\)/.test(l)), 'the writers follow the memory measured with the devices up: all branches still get tests, one at a time')
-check(/freemem` → freeMemoryMB/.test(x.prompts['explore setup']), 'explore setup measures free memory once the devices are up')
+x = await sim('audit: memory for five writers → all five at once (no fixed cap)', undefined, { map: { nodes: 5, branches: BR(5), blocked: [] }, 'explore setup': { writerSlots: 5 } })
+show(x); check(x.maxWriters === 5 && /capacity writer --max 5/.test(x.prompts['explore setup']), 'as many writers as fit with 1 GB kept free — no limit of three')
 
-x = await sim('fix: low memory → the lanes are fixed one at a time', FIX, { 'plan fixes r1': { lanes: [{ lane: 'lane1', files: ['lib/a.dart'], findings: ['X1'] }, { lane: 'lane2', files: ['lib/b.dart'], findings: ['X2'] }], freeMemoryMB: 1500, ...st(2) } })
+x = await sim('audit: low memory with the devices up → one writer at a time', undefined, { map: { nodes: 5, branches: BR(5), blocked: [] }, 'explore setup': { writerSlots: 0 } })
+show(x); check(x.maxWriters === 1 && x.calls.filter((c) => c.startsWith('write ')).length === 5 && x.logs.some((l) => /test writers: 1 at once/.test(l)), 'not even one fits with 1 GB kept free: the writers still run, one at a time')
+check(/`[^`]*capacity writer --max 5` → writerSlots/.test(x.prompts['explore setup']), 'explore setup asks the script how many writers fit, with the devices up')
+
+x = await sim('fix: low memory → the lanes are fixed one at a time', FIX, { 'plan fixes r1': { lanes: [{ lane: 'lane1', files: ['lib/a.dart'], findings: ['X1'] }, { lane: 'lane2', files: ['lib/b.dart'], findings: ['X2'] }], laneSlots: 1, ...st(2) } })
 show(x); check(!together(x, 'fix r1 lane1', 'fix r1 lane2') && x.calls.includes('fix r1 lane2') && x.logs.some((l) => /2 lanes, 1 at once/.test(l)), 'both lanes are fixed, never at the same time')
 
-x = await sim('audit: Linux → the emulator is gated on 4 GB, limited, software-rendered; Gradle capped', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })
+x = await sim('audit: Linux → the emulator is gated on what fits, limited, software-rendered; Gradle capped', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 const lin = x.prompts['test A1 Android runner']
-check(/make-room --root "\/p\/app" --need 4096/.test(lin) && /NOT ENOUGH MEMORY → do not start the emulator/.test(lin) && /-avd af-standard -memory 2048 -cores 2 -gpu swiftshader -no-snapshot-save/.test(lin), 'Linux: make-room must leave 4096 MB free or the emulator is not started; 2 GB, 2 cores, software rendering')
+check(/make-room --root "\/p\/app" --for emulator/.test(lin) && /NOT ENOUGH MEMORY → do not start the emulator/.test(lin) && /-avd af-standard -memory 2048 -cores 2 -gpu swiftshader -no-snapshot-save/.test(lin), 'Linux: the emulator starts only when it and its test run fit with 1 GB kept free; 2 GB, 2 cores, software rendering')
 check(/GRADLE_OPTS="-Dorg\.gradle\.jvmargs=-Xmx2000m -Dkotlin\.daemon\.jvm\.options=-Xmx1500m" "[^"]*flutter" test integration_test/.test(lin) && /make-room --root "\/p\/app" --gradle-only/.test(lin) && /GRADLE_OPTS=[^`]*build apk --debug`, then `[^`]*make-room --root "\/p\/app" --gradle-only/.test(x.prompts['explore setup']), 'Android builds and device tests run with Gradle capped, and its daemons are stopped after them')
 check(/GRADLE_OPTS=[^`]*build apk --debug/.test(x.prompts.setup) && /make-room --root "\/p\/app"`/.test(x.prompts.devices) && /make-room --root "\/p\/app"`/.test(x.prompts['audit report + close']) && !/shut down every booted simulator/.test(x.prompts['audit report + close']), 'setup builds capped; the device setup and the close free memory with make-room, never with xcrun on Linux')
 check(Object.values(x.prompts).filter((p) => /Project directory:/.test(p)).every((p) => /no sudo, no kill\/pkill\/killall\/taskkill/.test(p)), 'every agent is told never to touch the computer itself')
-x = await sim('audit: macOS → the emulator is gated on 2 GB, hardware-rendered', undefined)
-check(/--need 2048/.test(x.prompts['test A1 Android runner']) && /-memory 2048 -cores 2 -no-snapshot-save/.test(x.prompts['test A1 Android runner']) && !/swiftshader/.test(x.prompts['test A1 Android runner']), 'macOS (compresses memory before swapping): 2048 MB, the GPU as the emulator chooses')
+x = await sim('audit: macOS → the same memory rule, hardware-rendered', undefined)
+check(/--for emulator/.test(x.prompts['test A1 Android runner']) && !/--need \d/.test(x.prompts['test A1 Android runner']) && /-memory 2048 -cores 2 -no-snapshot-save/.test(x.prompts['test A1 Android runner']) && !/swiftshader/.test(x.prompts['test A1 Android runner']), 'one rule on every OS (1 GB kept free); on macOS the GPU as the emulator chooses')
 
-x = await sim('audit: low memory → one iOS runner; senior QA on the iPhone SE only', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 1500 }, 'test setup r1': { base: 'B', shards: [['a_flow_test.dart', 'b_flow_test.dart']], name: '', runTests: true } })
+x = await sim('audit: low memory → one iOS runner; senior QA on the iPhone SE only', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 1500, iosSlots: 1, iosEachMB: 2400, writerSlots: 3 }, 'test setup r1': { base: 'B', shards: [['a_flow_test.dart', 'b_flow_test.dart']], name: '', runTests: true } })
 show(x); check(x.calls.includes('test r1 iOS runner 1') && !x.calls.includes('test r1 iOS runner 2') && /simulator: iOS simulator S2/.test(x.prompts['senior QA 1']) && /scenario\(s\) 1, 2, 3, 4, 5, 6, 7, 8, 9 /.test(x.prompts['senior QA 1']), 'one runner; the one senior QA simulator is the smallest iPhone and runs every iOS scenario')
 
-x = await sim('audit: two simulators → scenarios split in two', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 2500 } })
+x = await sim('audit: two simulators → scenarios split in two', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 2500, iosSlots: 2, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(/simulator: iOS simulator S2/.test(x.prompts['senior QA 1']) && /simulator: iOS simulator S3/.test(x.prompts['senior QA 2']) && /1, 2, 3, 7, 6/.test(x.prompts['senior QA 1']) && /4, 5, 8, 9, 6/.test(x.prompts['senior QA 2']), 'the SE and the Pro Max split the scenarios')
 
-x = await sim('audit: no Mac (Linux) → Android only', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 } })
+x = await sim('audit: no Mac (Linux) → Android only', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(!x.calls.some((c) => /iOS runner|senior QA \d|probes/.test(c)) && x.calls.includes('test A1 Android runner') && /the Android emulator — Android emulator/.test(x.prompts['explore 1']), 'explore and every test on the Android emulator')
 check(/the only one \(no iOS simulator here\)/.test(x.prompts['senior QA Android']) && /all ten scenarios/.test(x.prompts['senior QA Android']) && /"baselineDevices":\["android"\]/.test(x.prompts['audit report + close']), 'Android senior QA runs every scenario; the baselines are the emulator\'s')
 
@@ -168,7 +171,7 @@ show(x); check(!x.calls.some((c) => c.startsWith('test setup') || c.startsWith('
 x = await sim('audit: fewer flow files than runners → no runner without tests', undefined, { 'test setup r1': { base: 'B', shards: [['integration_test/app_auditor_and_tester/a_flow_test.dart'], [], []], name: '', runTests: true } })
 show(x); check(x.calls.includes('test r1 iOS runner 1') && !x.calls.includes('test r1 iOS runner 2') && !/qa-r1-2/.test(x.prompts['merge r1']), 'an empty shard starts no runner and is not merged')
 
-x = await sim('audit: no iPhone 17 could be made → the SE explores', undefined, { devices: { ios: { standard: '', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000 } })
+x = await sim('audit: no iPhone 17 could be made → the SE explores', undefined, { devices: { ios: { standard: '', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 4000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(/Your device: iOS simulator S2/.test(x.prompts['explore 1']) && !/-d  /.test(Object.values(x.prompts).join(' ')), 'explore uses the SE; no command with an empty device')
 
 x = await sim('audit: a note typed after the command', 'focus on the checkout screens')
@@ -191,7 +194,7 @@ check(bad(x).length === 0, `no undefined/NaN in any prompt ${bad(x).join(', ')}`
 x = await sim('fix: "fix" typed after the command', 'fix')
 check(x.res.stage === 'fix' && /audit check/.test(x.prompts.setup), 'the word fix selects the fix stage')
 
-x = await sim('audit: Linux without KVM → no emulator boot is tried; the report says why', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: '' }, androidSkip: 'KVM requires a CPU that supports vmx or svm', freeMemoryMB: 4000 } })
+x = await sim('audit: Linux without KVM → no emulator boot is tried; the report says why', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: '' }, androidSkip: 'KVM requires a CPU that supports vmx or svm', freeMemoryMB: 4000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(/emulator" -accel-check/.test(x.prompts.devices) && !x.calls.some((c) => /Android runner|senior QA Android|^explore \d/.test(c)) && /this computer cannot run one \(KVM requires a CPU that supports vmx or svm\)/.test(x.prompts['audit report + close']) && x.calls.includes('write b1') && x.res.done === true, 'the acceleration check runs first; without it nothing waits on a boot, the widget tests still run, and section 8 of the report gives the reason')
 
 x = await sim('fix: no device → the fixes still run once, proven by widget tests', FIX, { setup: { ...FIX_SETUP, devicesClaimed: false } })
@@ -201,7 +204,7 @@ check(/set aside before the fix stage/.test(x.prompts.setup) && !/or there are u
 x = await sim('fix: the code changed since the audit → refused', FIX, { setup: { ...FIX_SETUP, ready: false, reason: 'the code changed since the audit — run the audit again' } })
 show(x); check(x.calls.join() === 'setup' && x.res.aborted && x.res.stage === 'fix', 'nothing runs when audit check refuses')
 
-const lanes = { lanes: [{ lane: 'lane1', files: ['lib/a.dart'], findings: ['X1'] }, { lane: 'lane2', files: ['lib/b.dart', 'lib/c.dart'], findings: ['X2', 'X3'] }], ...st(3) }
+const lanes = { lanes: [{ lane: 'lane1', files: ['lib/a.dart'], findings: ['X1'] }, { lane: 'lane2', files: ['lib/b.dart', 'lib/c.dart'], findings: ['X2', 'X3'] }], laneSlots: 3, ...st(3) }
 x = await sim('fix: two lanes in parallel → round 2 re-runs only the affected tests', FIX, {
   'plan fixes r1': lanes,
   'fix r1 lane1': { fixed: ['X1'], pendingDevice: [], outsideLane: [], ...st(2) },
@@ -256,26 +259,26 @@ show(x); check(!x.calls.includes('consistency setup') && x.res.done === false &&
 x = await sim('fix: a weak final check → not done', FIX, { 'final checks': { coverageOk: true, strayOk: true, ownTestsOk: false, analyzeOk: true, widgetOk: true, output: 'own tests: 1 newly failing' } })
 show(x); check(x.res.done === false && x.logs.some((l) => /app's own tests WORSE/.test(l)) && !/--done/.test(x.prompts['report + cleanup + release']), 'not done when the app\'s own tests got worse; the runner branches stay')
 
-x = await sim('fix: no Android emulator → not done', FIX, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 4000 } })
+x = await sim('fix: no Android emulator → not done', FIX, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 4000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(x.res.done === false && !x.calls.some((c) => /Android/.test(c)) && x.logs.some((l) => /Android test pass did not run/.test(l)), 'an app with Android is not done without its Android pass')
 
 // ───────────────────────────── platforms: only what the app has; a setup limit is never a problem ─────────────────────────────
 const close0 = (p) => JSON.parse(p.match(/runinfo set <that file>`: (\{.*?\})\n/)[1])
-x = await sim('audit: an Android-only app on a Mac → no iOS step, iOS not applicable, no iOS problem', undefined, { setup: { ...SETUP, iosProject: false, bundleId: '', iosApp: '' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })
+x = await sim('audit: an Android-only app on a Mac → no iOS step, iOS not applicable, no iOS problem', undefined, { setup: { ...SETUP, iosProject: false, bundleId: '', iosApp: '' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); let ci = close0(x.prompts['audit report + close'])
 check(!x.calls.some((c) => /iOS runner|^senior QA \d|probes/.test(c)) && x.calls.includes('test A1 Android runner') && /the Android emulator/.test(x.prompts['explore 1']), 'an app with no ios/ project runs everything on Android')
 check(ci.platforms.ios.inApp === false && ci.platforms.ios.tested === false && ci.platforms.ios.note === '' && !ci.skipped.some((s) => /^iOS/.test(s)), 'iOS is recorded as not part of the app — not as untested, and never as a problem')
 check(x.logs.some((l) => /iOS: the app has no iOS project/.test(l)) && !x.logs.some((l) => /did not build for iOS/.test(l)), 'the run says why iOS is absent; no build failure is invented for it')
 check(/only when iosProject and iosHost/.test(x.prompts.setup) && /never one the app has no project for/.test(x.prompts.setup) && /host --root \. --sdk "/.test(x.prompts.setup), 'setup builds a platform only when the app has it and this computer can build it, decided by the script')
 
-x = await sim('fix: an iOS-only app → no Android step, and done without one', FIX, { setup: { ...FIX_SETUP, android: false, applicationId: '' }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000 } })
+x = await sim('fix: an iOS-only app → no Android step, and done without one', FIX, { setup: { ...FIX_SETUP, android: false, applicationId: '' }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(!x.calls.some((c) => /Android/.test(c)) && x.res.done === true && !x.logs.some((l) => /Android test pass did not run/.test(l)), 'an app with no android/ project is done without an Android pass')
 
-x = await sim('audit: the app has iOS but this computer has no Xcode → iOS not tested, said plainly, not a problem', undefined, { setup: { ...SETUP, iosHost: false }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })
+x = await sim('audit: the app has iOS but this computer has no Xcode → iOS not tested, said plainly, not a problem', undefined, { setup: { ...SETUP, iosHost: false }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); ci = close0(x.prompts['audit report + close'])
 check(ci.skipped.some((s) => /^iOS: not tested on this computer — iOS apps are built only on macOS with Xcode, and Xcode is not installed here; this is a limit of the test setup, not a problem in the app$/.test(s)) && ci.platforms.ios.inApp === true && ci.platforms.ios.tested === false && /cannot build iOS/.test(ci.platforms.ios.note), 'a missing Xcode is "not tested here" with the reason, in the report — never a finding')
 
-x = await sim('audit: the app has Android but this computer has no Android SDK → Android not tested, not a problem', undefined, { setup: { ...SETUP, androidSdk: false }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000 } })
+x = await sim('audit: the app has Android but this computer has no Android SDK → Android not tested, not a problem', undefined, { setup: { ...SETUP, androidSdk: false }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); ci = close0(x.prompts['audit report + close'])
 check(!x.calls.some((c) => /Android/.test(c)) && ci.skipped.some((s) => /^Android: not tested on this computer — it has no Android SDK; this is a limit of the test setup, not a problem in the app$/.test(s)) && /no Android SDK/.test(ci.platforms.android.note), 'a missing Android SDK is "not tested here", never a build failure')
 
@@ -284,7 +287,7 @@ check(Object.values(x.prompts).filter((p) => /Project directory:/.test(p)).every
 check(/untested android "the emulator was not started: <its message>"/.test(x.prompts['test A1 Android runner']) && /untested android "the emulator did not boot/.test(x.prompts['test A1 Android runner']) && !/critical finding "Android emulator/.test(x.prompts['test A1 Android runner']), 'too little memory, too little disk, or a failed boot is "not tested", never a problem in the app')
 check(/--kind crash --os <ios\|android> --impact "the app cannot be built/.test(x.prompts.setup), 'a real build failure names its platform')
 check(/not a defect: file nothing, only list it in dismissed/.test(x.prompts['layout suspects']), 'a layout suspect its tests disprove is not filed as a problem')
-x = await sim('fix: the app has Android, this computer has no Android SDK → the fix stage can still finish', FIX, { setup: { ...FIX_SETUP, androidSdk: false }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000 } })
+x = await sim('fix: the app has Android, this computer has no Android SDK → the fix stage can still finish', FIX, { setup: { ...FIX_SETUP, androidSdk: false }, devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: '' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })
 show(x); check(x.res.done === true && !x.calls.some((c) => /Android/.test(c)) && !x.logs.some((l) => /Android test pass did not run/.test(l)), 'an Android pass this computer cannot run never blocks done — the report says Android was not tested here')
 
 x = await sim('audit: the Android runner ran no test → Android is not recorded as covered', undefined, { 'test A1 Android runner': { testsRun: 0, passed: 0, failed: 0, testsFixed: [], filed: [], blocked: [], resolved: [], ...st() } })
@@ -301,10 +304,20 @@ check(/when done, `[^`]*make-room --root "\/p\/app" --gradle-only`/.test(x.promp
 x = await sim('fix: a consistency regression names the platform of its device', FIX)
 check(/--kind layout --os ios --impact/.test(x.prompts['consistency ios-17']) && /--kind layout --os ios --impact/.test(x.prompts['consistency ios-se']), 'each consistency checker files on the platform of its own device')
 
+// memory: one rule — 1 GB kept free, the rest used; the counts come from `pipeline.mjs capacity`, never a threshold here
+x = await sim('audit: not even one iPhone fits with 1 GB kept free → iOS not tested here, with the numbers', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 2300, iosSlots: 0, iosEachMB: 2400, writerSlots: 1 } })
+show(x); ci = close0(x.prompts['audit report + close'])
+check(!x.calls.some((c) => /iOS runner|^senior QA \d|probes/.test(c)) && x.calls.includes('test A1 Android runner') && /the Android emulator/.test(x.prompts['explore 1']), 'no iPhone simulator is booted into the reserve; Android still runs')
+check(ci.skipped.some((s) => /^iOS: not tested — this computer did not have the memory for one iPhone simulator and its test run \(2300 MB available, 3424 MB needed: 2400 MB for the simulator and its test run \+ 1024 MB always kept free\)/.test(s)) && ci.platforms.ios.tested === false, 'the report says why, with the measured numbers — a limit of this computer, not a problem in the app')
+check(/capacity ios-sim --max <how many iPhone udids you return/.test(x.prompts.devices) && /capacity writer`/.test(x.prompts.devices), 'the device setup asks the script how many iPhones and writers fit')
+x = await sim('fix: the audit used 3 iPhones, only 2 fit now → the consistency check runs in two batches', FIX, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000, iosSlots: 2, iosEachMB: 2400, writerSlots: 3 } })
+check(x.calls.includes('consistency setup') && x.calls.includes('consistency setup 2') && together(x, 'consistency ios-17', 'consistency ios-se') && !together(x, 'consistency ios-17', 'consistency ios-pro-max') && x.calls.indexOf('consistency setup 2') > x.calls.indexOf('consistency ios-se'), 'never more simulators at once than fit: the third baseline device is checked in a second batch')
+check(/shut down the previous batch's simulators \(`xcrun simctl shutdown <udid>` for S1, S2\)/.test(x.prompts['consistency setup 2']) && /already built/.test(x.prompts['consistency setup 2']) && x.res.done === true, 'the next batch frees the previous one first and does not build again; all three are compared, done')
+
 // every command the prompts tell an agent to run passes the plugin's own guard — a refused command would stall a step
 {
   const cmds = new Set()
-  for (const run of [await sim('guard sweep: audit', undefined), await sim('guard sweep: fix', FIX), await sim('guard sweep: Linux', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000 } })])
+  for (const run of [await sim('guard sweep: audit', undefined), await sim('guard sweep: fix', FIX), await sim('guard sweep: Linux', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, freeMemoryMB: 6000, iosSlots: 3, iosEachMB: 2400, writerSlots: 3 } })])
     for (const p of Object.values(run.prompts)) for (const m of p.matchAll(/`([^`\n]{3,})`/g)) cmds.add(m[1])
   const refused = [...cmds].filter((c) => guardCheck(c)).map((c) => `${guardCheck(c)}: ${c.slice(0, 120)}`)
   check(cmds.size > 100 && !refused.length, `all ${cmds.size} commands in the prompts pass the guard${refused.length ? ` — refused: ${refused.join(' | ')}` : ''}`)

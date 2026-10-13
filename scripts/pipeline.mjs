@@ -47,7 +47,8 @@
 //                              flutter's startup lockfile) and prunes worktrees whose folder is gone: never waited for
 //   host [--root <app>] [--sdk <dir>] — this computer (os; ios = Xcode installed; androidSdk) and the app (iosProject, androidProject)
 //   freemem | freedisk [<dir>] — memory the devices can use (MB); free disk (GB)
-//   make-room [--root <app>] [--gradle-only] [--need <MB>] [--sdk <dir>] — frees memory the plugin's way only, while this
+//   capacity <ios-sim|emulator|writer> [--max <n>] — how many fit now: (available − 1 GB kept free) ÷ the cost of one (devices: learned)
+//   make-room [--root <app>] [--gradle-only] [--for <ios-sim|emulator> | --need <MB>] [--sdk <dir>] — frees memory the plugin's way only, while this
 //                              run holds the device lock: its own booted devices and its own (capped) Gradle/Kotlin daemons;
 //                              prints free memory before/after; --need: fails when less is free
 //   stale <log> [--minutes 10] [--device <id> --platform ios|android --app <id> --sdk <dir>] — a device test run: finished, running or stalled
@@ -1049,15 +1050,49 @@ function appRestart(a) {
   else run1(sdkTool(sdk, 'adb'), ['-s', dev, 'shell', 'am', 'force-stop', app])
   return `stopped ${killed.length} flutter process(es) for ${dev}${killed.length ? ` (${killed.join(', ')})` : ''} and the app ${app} — re-run only the file the stalled run was on`
 }
-// memory the test devices can use, in MB: macOS free + inactive pages (vm_stat), Linux MemAvailable, else free physical memory
+// Memory the devices and agents can use, in MB — what the system itself reports as available. macOS: the kernel's
+// memorystatus level (the "System-wide memory free percentage" Activity Monitor's memory pressure is based on) × total
+// memory; it counts what macOS reclaims at once (cached files, purgeable, inactive). Free + inactive pages alone
+// under-count it by half or more on a working Mac (measured on this one: 1197 MB against the kernel's 2703 MB).
+// Linux: MemAvailable. Windows: available physical memory.
 function freeMB() {
-  if (MAC) { const v = run1('vm_stat', []), pg = +(v.match(/page size of (\d+)/) || [, 4096])[1], n = (k) => +((v.match(new RegExp(`${k}:\\s+(\\d+)`)) || [, 0])[1]); return Math.round(((n('Pages free') + n('Pages inactive')) * pg) / 1048576) }
+  if (MAC) {
+    const lvl = +run1('sysctl', ['-n', 'kern.memorystatus_level']).trim(), total = +run1('sysctl', ['-n', 'hw.memsize']).trim()
+    if (lvl > 0 && total > 0) return Math.round((total * lvl) / 100 / 1048576)
+    const v = run1('vm_stat', []), pg = +(v.match(/page size of (\d+)/) || [, 4096])[1], n = (k) => +((v.match(new RegExp(`${k}:\\s+(\\d+)`)) || [, 0])[1])
+    return Math.round(((n('Pages free') + n('Pages inactive') + n('Pages speculative') + n('Pages purgeable')) * pg) / 1048576)
+  }
   if (process.platform === 'linux') { const m = fs.readFileSync('/proc/meminfo', 'utf8').match(/MemAvailable:\s+(\d+) kB/); if (m) return Math.round(+m[1] / 1024) }
   return Math.round(os.freemem() / 1048576)
 }
-// Free memory an emulator needs before it boots: Linux swaps to disk without compressing first, and a desktop swapping
-// that hard freezes; macOS and Windows compress memory before they swap. The workflow's BOOT_NEED is the same rule.
-export const bootNeed = (platform = process.platform) => (platform === 'linux' ? 4096 : 2048)
+// One rule for every device and every parallel agent: 1 GB always stays free for the system and the user; everything
+// else may be used. How many of a kind fit = (available − 1 GB) ÷ what one costs.
+export const RESERVE_MB = 1024
+// What one more costs, in MB. A device's own share is learned on this machine: each time make-room shuts the plugin's
+// simulators or its emulator down, the memory that comes back, per device, is recorded in ~/.app-factory/costs.json
+// (the median of the last 5 is used). Until a first run has measured it, and for what a test run adds next to its
+// device (the flutter tool, xcodebuild or Gradle, the app), the estimates below.
+// ponytail: the runner and writer figures are estimates — measure them the same way if a run report shows them off
+const DEVICE_MB = { 'ios-sim': 1200, emulator: 2560 }
+const ALONGSIDE_MB = { 'ios-sim': 1200, emulator: 1500, writer: 1200 }
+const costsFile = () => path.join(process.env.APP_FACTORY_HOME || path.join(os.homedir(), '.app-factory'), 'costs.json')
+const learned = () => { try { return JSON.parse(fs.readFileSync(costsFile(), 'utf8')) } catch { return {} } }
+const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)] }
+export function deviceCost(kind) { const xs = learned()[kind]; return Array.isArray(xs) && xs.length ? median(xs) : DEVICE_MB[kind] || 0 }
+export const unitCost = (kind) => deviceCost(kind) + (ALONGSIDE_MB[kind] || 0)
+export const fit = (availableMB, eachMB, max) => Math.max(0, Math.min(max, Math.floor((availableMB - RESERVE_MB) / eachMB)))
+function learnCost(kind, mbEach) {
+  if (!(mbEach > 200 && mbEach < 8000)) return // noise: something else freed or took memory meanwhile
+  const c = learned(); c[kind] = [...(c[kind] || []), Math.round(mbEach)].slice(-5)
+  fs.mkdirSync(path.dirname(costsFile()), { recursive: true }); fs.writeFileSync(costsFile(), JSON.stringify(c, null, 2))
+}
+// capacity <ios-sim|emulator|writer> [--max <n>] — how many fit now: the decision every parallel step takes
+function capacity(a) {
+  const kind = a[0], o = optOf(a)
+  if (!['ios-sim', 'emulator', 'writer'].includes(kind)) throw new Error('capacity <ios-sim|emulator|writer> [--max <n>]')
+  const availableMB = freeMB(), eachMB = unitCost(kind), max = +(o('--max') || 99)
+  return JSON.stringify({ kind, availableMB, reserveMB: RESERVE_MB, eachMB, measured: Array.isArray(learned()[kind]), count: fit(availableMB, eachMB, max) })
+}
 // The run's own Gradle and Kotlin daemons carry the heap caps the workflow's GRADLE_OPTS gives every Android build
 // (FLG in test-app.js) — values no Flutter template or Android Studio uses, so a daemon started by anything else (the
 // template's -Xmx8G, a user's own 2g or 2048m) is never stopped. `gradlew --stop` would stop every daemon of that
@@ -1083,10 +1118,13 @@ function makeRoom(a) {
   const h = lockInfo(deviceLock()), mine = Boolean(h && h.project && (samePath(h.project, o('--root') || '.') || (h.pid && h.pid === claudePid())))
   const before = freeMB()
   const lines = !mine ? [`devices and Gradle left alone — ${h ? `the device lock is held by ${h.project}` : 'this project does not hold the device lock'}`] : a.includes('--gradle-only') ? [] : stopDevices(sdk)
+  // what one device gave back is what it costs on this machine — one kind at a time, so the figure is that device's
+  const sims = lines.filter((l) => l.startsWith('simulator ')).length, emus = lines.filter((l) => l.startsWith('emulator ')).length
+  if (sims + emus) { sleepMs(3000); const back = freeMB() - before; if (sims && !emus) learnCost('ios-sim', back / sims); if (emus && !sims) learnCost('emulator', back / emus) }
   if (mine && process.env.APP_FACTORY_NO_DEVICES !== '1') lines.push(`this run's Gradle/Kotlin daemons stopped: ${stopOwnDaemons()}`)
-  const after = freeMB(), need = +(o('--need') || 0)
+  const kind = o('--for'), after = freeMB(), need = kind ? RESERVE_MB + unitCost(kind) : +(o('--need') || 0)
   const text = `${lines.length ? lines.join('; ') : 'nothing of the plugin was running'}; free memory ${before} → ${after} MB (measured)`
-  if (need && after < need) throw new Error(`NOT ENOUGH MEMORY: ${text}, ${need} MB needed — do not start the device; record it with untested and go on without it`)
+  if (need && after < need) throw new Error(`NOT ENOUGH MEMORY: ${text}, ${need} MB needed${kind ? ` (${unitCost(kind)} MB for the ${kind === 'emulator' ? 'emulator and its test run' : kind} + ${RESERVE_MB} MB always kept free)` : ''} — do not start the device; record it with untested and go on without it`)
   return text
 }
 function deviceReset(a) {
@@ -1110,7 +1148,7 @@ function deviceReset(a) {
   run1(adb, ['-s', dev, 'emu', 'kill'], quick)
   for (const until = Date.now() + 60000; Date.now() < until && run1(adb, ['devices'], quick).includes(dev); ) sleepMs(1000)
   // the same memory floor as a first boot: an emulator booted into too little memory freezes the computer, not the app
-  makeRoom(['--sdk', sdk, '--need', String(bootNeed())])
+  makeRoom(['--sdk', sdk, '--for', 'emulator'])
   // the emulator is the one process allowed to keep running (a window, like the Simulator app)
   spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, '-wipe-data', '-no-snapshot-load', '-no-audio', ...emulatorFlags()], { detached: true, stdio: 'ignore' }).unref()
   run1(adb, ['wait-for-device'], { timeout: 180000 })
@@ -1159,6 +1197,7 @@ function run([cmd, ...a]) {
   if (cmd === 'app-restart') return appRestart(a)
   if (cmd === 'device-reset') return deviceReset(a)
   if (cmd === 'make-room') return makeRoom(a)
+  if (cmd === 'capacity') return capacity(a)
   if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
   if (cmd === 'scope') return scope(a)
   if (cmd === 'devices') return devices(a)
@@ -2032,7 +2071,23 @@ function selftest() {
   assert.deepEqual(ownDaemons(rowsD), [1, 4])
   const wf = fs.readFileSync(new URL('../workflows/test-app.js', import.meta.url), 'utf8')
   assert.ok(wf.includes(`-Dorg.gradle.jvmargs=${GRADLE_CAP.gradle} -Dkotlin.daemon.jvm.options=${GRADLE_CAP.kotlin}`), 'the workflow caps every Android build with the signature make-room stops')
-  assert.ok(wf.includes(`setup.hostOs === 'linux' ? ${bootNeed('linux')} : ${bootNeed('darwin')}`) && bootNeed('win32') === bootNeed('darwin'), 'the workflow and device-reset use the same memory floor')
+  // one memory rule: (available − 1 GB) ÷ the cost of one; the workflow asks the script, never its own thresholds
+  assert.equal(RESERVE_MB, 1024); assert.equal(fit(1023, 1200, 3), 0); assert.equal(fit(3424, 1200, 3), 2); assert.equal(fit(99999, 1200, 3), 3); assert.equal(fit(5000, 1200, 99), 3)
+  assert.ok(!/BOOT_NEED|mem >= 3500|const slots = /.test(wf), 'no memory threshold of its own left in the workflow')
+  assert.ok(+run(['freemem']) > 0 && JSON.parse(run(['capacity', 'writer', '--max', '2'])).count <= 2)
+  assert.throws(() => run(['capacity', 'tablet']), /capacity <ios-sim\|emulator\|writer>/)
+  { // a device's cost is learned from what comes back when it is shut down; until then, the estimate
+    const home0 = process.env.APP_FACTORY_HOME; process.env.APP_FACTORY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cost-'))
+    assert.equal(deviceCost('ios-sim'), 1200); assert.equal(JSON.parse(run(['capacity', 'ios-sim'])).measured, false)
+    learnCost('ios-sim', 900); learnCost('ios-sim', 50); learnCost('ios-sim', 1100); learnCost('ios-sim', 1000)
+    assert.equal(deviceCost('ios-sim'), 1000, 'the median of what was measured; noise (50 MB) ignored')
+    assert.equal(unitCost('ios-sim'), 1000 + 1200); assert.equal(JSON.parse(run(['capacity', 'ios-sim'])).measured, true)
+    // make-room --for: the reserve plus one emulator and its test run — refused below it, never a fixed per-OS number
+    const needE = RESERVE_MB + unitCost('emulator'), availE = freeMB()
+    if (availE < needE - 500) assert.throws(() => run(['make-room', '--root', os.tmpdir(), '--for', 'emulator']), new RegExp(`NOT ENOUGH MEMORY: .*, ${needE} MB needed \\(${unitCost('emulator')} MB for the emulator and its test run \\+ 1024 MB always kept free\\)`))
+    else if (availE > needE + 500) assert.match(run(['make-room', '--root', os.tmpdir(), '--for', 'emulator']), /free memory \d+ → \d+ MB/)
+    process.env.APP_FACTORY_HOME = home0
+  }
   // the device lock names a folder by any path to it (/tmp vs /private/tmp, a trailing slash)
   assert.ok(samePath(os.tmpdir(), fs.realpathSync(os.tmpdir())) && samePath(`${os.tmpdir()}/`, os.tmpdir()) && !samePath(os.tmpdir(), os.homedir()) && !samePath(null, os.tmpdir()))
   // device-reset refuses a user's device before stopping anything that drives it
@@ -2052,7 +2107,7 @@ try {
   const argv = process.argv.slice(2)
   // Device commands never write state and can take minutes (device-reset waits for a boot): outside the write lock,
   // which other writers take over after 30 s.
-  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'make-room', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
+  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
 } catch (e) {
   console.error(`pipeline: ${e.message}`)
   process.exit(1)
