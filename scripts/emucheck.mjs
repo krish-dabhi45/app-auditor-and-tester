@@ -93,6 +93,7 @@ report.load = { writers, basis, niceness: load.map((p) => niceOf(p.pid)) }
 if (config === 'after') check('the writers\' load runs at low priority (nice 10)', report.load.niceness.every((n) => n === 10), report.load)
 
 // 3. the scenario: 15 cold starts with taps, under the load
+const scenarioAt = +adb('shell', 'date', '+%s').trim() // device clock: ANRs before it came while booting or settling
 const starts = [], startRaw = []
 for (let i = 0; i < 15; i++) {
   adb('shell', 'am', 'force-stop', pkg)
@@ -104,18 +105,31 @@ for (let i = 0; i < 15; i++) {
   await sleep(2000)
 }
 for (const p of load) { try { process.kill(-p.pid, 'SIGKILL') } catch { /* gone */ } }
-const anrLines = adb('logcat', '-b', 'events', '-d').split('\n').filter((l) => /\bam_anr\b/.test(l))
-const byProcess = {}
-for (const l of anrLines) { const m = l.match(/am_anr\s*:\s*\[\d+,\d+,([^,]+),/); const k = m ? m[1] : '?'; byProcess[k] = (byProcess[k] || 0) + 1 }
+const anrLines = adb('logcat', '-b', 'events', '-d', '-v', 'epoch').split('\n').filter((l) => /\bam_anr\b/.test(l))
+const byProcess = {}, inScenario = {}
+for (const l of anrLines) {
+  const m = l.match(/am_anr\s*:\s*\[\d+,\d+,([^,]+),/), k = m ? m[1] : '?', at = +(l.trim().match(/^(\d+)\./) || [, 0])[1]
+  byProcess[k] = (byProcess[k] || 0) + 1
+  if (at >= scenarioAt) inScenario[k] = (inScenario[k] || 0) + 1
+}
 report.scenario = { coldStartMs: starts, medianColdStartMs: median(starts), failedStarts: starts.filter((x) => x === null).length, starts: startRaw }
-report.anrs = { total: anrLines.length, byProcess, reasons: adb('logcat', '-d', '-s', 'ActivityManager:E').split('\n').filter((l) => /ANR in |Reason: /.test(l)).slice(-8).map((l) => l.trim()) }
+report.anrs = { total: anrLines.length, byProcess, whileTheAppWasUsed: Object.values(inScenario).reduce((t, n) => t + n, 0), whileTheAppWasUsedByProcess: inScenario, reasons: adb('logcat', '-d', '-s', 'ActivityManager:E').split('\n').filter((l) => /ANR in |Reason: /.test(l)).slice(-8).map((l) => l.trim()) }
 console.log(JSON.stringify({ scenario: report.scenario, anrs: report.anrs }))
 
 // 4. after: real dialogs, answered by probe
 if (config === 'after') {
+  const probe = (app) => JSON.parse(pipe('probe', serial, '--platform', 'android', '--app', app, '--sdk', sdk))
   // what Android did meanwhile — its ANR events and the focused window — so a dialog that never shows says why
   const trace = []
-  const dialogFor = async (ms) => { for (const until = Date.now() + ms; Date.now() < until; await sleep(1000)) { const w = adb('shell', 'dumpsys', 'window'), d = systemDialog(w); trace.push((w.match(/mCurrentFocus=\S+ \S+ ([^}]*)\}/) || [, '?'])[1]); if (d) return d } return null }
+  // the first dialog of that kind; any other one (a frozen app's leftover "isn't responding") is answered by probe, as in a run
+  const dialogFor = async (ms, kind = null) => {
+    for (const until = Date.now() + ms; Date.now() < until; await sleep(1000)) {
+      const w = adb('shell', 'dumpsys', 'window'), d = systemDialog(w); trace.push((w.match(/mCurrentFocus=\S+ \S+ ([^}]*)\}/) || [, '?'])[1])
+      if (d && (!kind || d.kind === kind)) return d
+      if (d) probe(pkg)
+    }
+    return null
+  }
   const anrEvents = () => adb('logcat', '-b', 'events', '-d').split('\n').filter((l) => /\bam_anr\b/.test(l)).length
   const hang = async () => {
     adb('shell', 'am', 'force-stop', pkg); trace.length = 0
@@ -130,7 +144,6 @@ if (config === 'after') {
     return d
   }
   const hangInfo = []
-  const probe = (app) => JSON.parse(pipe('probe', serial, '--platform', 'android', '--app', app, '--sdk', sdk))
   let d = await hang()
   check('a real "isn\'t responding" dialog for the app (its main thread asleep 90 s)', d && d.kind === 'not responding' && d.process === pkg, hangInfo.at(-1))
   let pr = probe(pkg)
@@ -143,7 +156,7 @@ if (config === 'after') {
   adb('shell', 'settings', 'put', 'global', 'show_first_crash_dialog', '1'); adb('shell', 'settings', 'put', 'secure', 'show_first_crash_dialog_dev_option', '1')
   adb('shell', 'am', 'force-stop', pkg)
   let s = null
-  for (let k = 0; k < 2 && !s; k++) { adb('shell', 'am', 'start', '-n', `${pkg}/.MainActivity`, '--ez', 'crash', 'true'); s = await dialogFor(20000) }
+  for (let k = 0; k < 2 && !s; k++) { adb('shell', 'am', 'start', '-n', `${pkg}/.MainActivity`, '--ez', 'crash', 'true'); s = await dialogFor(30000, 'stopped') }
   pr = s ? probe(pkg) : null
   check('probe: the app\'s "has stopped" dialog closed, reported as a crash (critical)', s && s.kind === 'stopped' && pr && pr.state === 'stopped' && pr.dialog.whose === 'app' && pr.dialog.cleared && /critical finding --kind crash/.test(pr.next), { dialog: s, probe: pr })
   const quiet = JSON.parse(pipe('probe', serial, '--platform', 'android', '--app', pkg, '--sdk', sdk))
