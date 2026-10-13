@@ -234,9 +234,15 @@ const gitQuiet = (root, ...args) => { try { return git(root, ...args) } catch { 
 const MAC = process.platform === 'darwin'
 // every helper command is killed after 120 s (a wedged adb server or simctl would otherwise hang the run); a caller may pass its own
 const run1 = (cmd, args, opts = {}) => { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 120000, ...opts }) } catch { return '' } }
-// The emulator's limits, whatever the AVD says: 2 GB of RAM and 2 cores. On Linux, software rendering: a host GPU driver
-// fault there can freeze the whole desktop (Windows resets a hung GPU driver itself; macOS renders through Metal).
-export const emulatorFlags = (platform = process.platform) => ['-memory', String(EMU_RAM_MB), '-cores', '2', ...(platform === 'linux' ? ['-gpu', 'swiftshader'] : [])]
+// The emulator's limits, whatever the AVD says: 2 GB of RAM and 2 cores. Graphics: -gpu auto on every OS — the host GPU
+// where the emulator trusts its driver, else its own software renderer (SwiftShader). Software rendering draws every frame
+// on the CPU, which is what starved the emulator into "isn't responding" on Linux (v0.9 forced it there). A computer whose
+// GPU driver misbehaves with the emulator: APP_FACTORY_EMULATOR_GPU=swiftshader_indirect forces software rendering.
+export const emulatorFlags = (env = process.env) => {
+  const gpu = env.APP_FACTORY_EMULATOR_GPU || 'auto'
+  if (!/^[a-z_]+$/.test(gpu)) throw new Error(`APP_FACTORY_EMULATOR_GPU must be an emulator -gpu mode (auto, host, swiftshader_indirect, …), got "${gpu}"`)
+  return ['-memory', String(EMU_RAM_MB), '-cores', '2', '-gpu', gpu]
+}
 // Android SDK tools: emulator and adb are .exe on Windows (found without the extension), avdmanager is a .bat
 const sdkTool = (sdk, t) => path.join(sdk, ...{ adb: ['platform-tools', 'adb'], emulator: ['emulator', 'emulator'], avdmanager: ['cmdline-tools', 'latest', 'bin', process.platform === 'win32' ? 'avdmanager.bat' : 'avdmanager'] }[t])
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -881,12 +887,50 @@ export function auditReportMd(s) {
   ].join('\n')
 }
 
+// Android's dialogs over the screen. "<app> isn't responding" (an ANR: a process's main thread did not take an input or
+// focus event within 5 s) and "<app> has stopped" are system windows; the window that has focus names their process
+// (dumpsys window: mCurrentFocus=Window{… Application Not Responding: <process>}). An ANR is the load of the moment as
+// often as the app: a starved emulator (software rendering, a just-booted system, the host's CPU busy) misses the 5 s with
+// ordinary startup work. So it is answered "Wait" (the app goes on; "Close app" would kill it and look like a crash),
+// its log lines are kept, and only the app's own ANR that comes back on a settled emulator is a finding.
+export function systemDialog(dumpsysWindow) {
+  const m = String(dumpsysWindow).match(/mCurrentFocus=Window\{\S+ \S+ (Application Not Responding|Application Error): ([^\s}]+)\}/)
+  return m ? { kind: m[1] === 'Application Error' ? 'stopped' : 'not responding', process: m[2] } : null
+}
+// the centre of the view with this resource id in a uiautomator dump (bounds="[x1,y1][x2,y2]")
+export function buttonCenter(xml, id) {
+  const m = String(xml).match(new RegExp(`resource-id="${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*?bounds="\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]"`))
+  return m ? [Math.round((+m[1] + +m[3]) / 2), Math.round((+m[2] + +m[4]) / 2)] : null
+}
+export const whose = (proc, app) => (app && (proc === app || proc.startsWith(`${app}:`)) ? 'app' : 'other')
+function answerDialog(adb, dev, app) {
+  const focus = () => systemDialog(run1(adb, ['-s', dev, 'shell', 'dumpsys', 'window'], { timeout: 30000 }))
+  const d = focus()
+  if (!d) return null
+  // its log: ActivityManager's "ANR in <process>" / "FATAL EXCEPTION" lines and the reason under them
+  const log = run1(adb, ['-s', dev, 'logcat', '-d', '-t', '3000', 'ActivityManager:E', 'AndroidRuntime:E', '*:S'], { timeout: 30000 }).split('\n').map((l) => l.trim())
+    .filter((l) => /ANR in |Reason: |FATAL EXCEPTION|Process: /.test(l)).slice(-6)
+  const button = d.kind === 'not responding' ? ['android:id/aerr_wait', 'Wait'] : ['android:id/aerr_close', 'Close app']
+  const xy = buttonCenter(run1(adb, ['-s', dev, 'shell', 'uiautomator dump /sdcard/af-dialog.xml >/dev/null 2>&1; cat /sdcard/af-dialog.xml'], { timeout: 30000 }), button[0])
+  if (xy) run1(adb, ['-s', dev, 'shell', 'input', 'tap', String(xy[0]), String(xy[1])], { timeout: 15000 })
+  let cleared = false
+  for (let i = 0; i < 5 && !cleared; i++) { sleepMs(1000); cleared = !focus() }
+  return { ...d, whose: whose(d.process, app), answered: xy ? button[1] : null, cleared, log }
+}
+const dialogNext = (d, dev) => !d.cleared ? `the dialog could not be answered (${d.answered ? 'it stayed after the tap' : 'its button was not found'}) — \`app-restart\`, then \`device-reset\` if it is still there; never a finding by itself`
+  : d.whose === 'other' ? `${d.process} — not the app — ${d.kind === 'stopped' ? 'stopped; its dialog was closed' : 'was not answering; answered Wait'}. Never a finding about the app: probe again and redo your step`
+  : d.kind === 'stopped' ? 'the app has stopped (a crash): a critical finding --kind crash with your steps and these log lines; relaunch it and go on'
+  : `the app did not answer input within 5 s (answered Wait, the app goes on). Not a finding yet — the emulator may have been starved: \`settle ${dev}\`, then redo the step once; "not responding" again → a major finding --kind hang "not responding in <step>" with these log lines`
+
 // Facts for a by-hand stuck check: is the device up, is the app's process running, and what the screen shows now
 // (a hash — two probes with the same hash and no reaction to a tap means a frozen screen). The agent acts on these, not on a guess.
 function probe(a) {
   const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
   if (!dev || !['ios', 'android'].includes(platform)) throw new Error('probe <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
-  const up = deviceUp(platform, dev, sdk), alive = appAlive(platform, dev, app, sdk)
+  const up = deviceUp(platform, dev, sdk)
+  // Android's own dialog over the screen is answered first, by this script — never by the agent's tap
+  const dialog = up && platform === 'android' ? answerDialog(sdkTool(sdk, 'adb'), dev, app) : null
+  const alive = appAlive(platform, dev, app, sdk)
   let screen = null
   if (up) {
     const tmp = path.join(os.tmpdir(), `probe-${process.pid}.png`)
@@ -894,6 +938,7 @@ function probe(a) {
     else { try { fs.writeFileSync(tmp, execFileSync(sdkTool(sdk, 'adb'), ['-s', dev, 'exec-out', 'screencap', '-p'], { maxBuffer: 64e6, stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000 })) } catch { /* no screenshot (a frozen device times out) */ } }
     if (fs.existsSync(tmp)) { screen = crypto.createHash('sha1').update(fs.readFileSync(tmp)).digest('hex').slice(0, 12); fs.rmSync(tmp) }
   }
+  if (dialog) return JSON.stringify({ device: up, app: alive, screen, state: dialog.kind, dialog, next: dialogNext(dialog, dev) })
   const state = up === false ? 'device down' : alive === false ? 'app not running' : 'up'
   return JSON.stringify({ device: up, app: alive, screen, state, next: { 'device down': '`device-reset`, then reinstall and continue', 'app not running': 'the app crashed or was closed: a critical finding if your last action closed it (with the steps), then relaunch it and go on', up: 'compare screen with the probe before your last tap: the same hash after a tap that should change the screen, twice → `app-restart`' }[state] })
 }
@@ -912,11 +957,14 @@ function stray(root) {
 }
 
 // Splits the integration test files across n runners, largest first onto the lightest runner (size ≈ run time).
-function shard(n, root) {
-  if (!(n >= 1)) throw new Error('shard <n> [--root <dir>]')
+function shard(n, root, name = null) {
+  if (!(n >= 1)) throw new Error('shard <n> [--root <dir>] [--name <regex>]')
+  // --name: only the files with a test the name filter can run (a node id in the file) — on a device each file is a build,
+  // an install and a launch, which a file with nothing to run would cost for nothing
+  const re = name ? new RegExp(name) : null
   // only this plugin's flow tests: the app's own integration tests have setups this run does not know
   const dirp = path.join(root, 'integration_test', 'app_auditor_and_tester')
-  const files = fs.existsSync(dirp) ? fs.readdirSync(dirp).filter((f) => f.endsWith('_flow_test.dart')).map((f) => ({ f: `integration_test/app_auditor_and_tester/${f}`, b: fs.statSync(path.join(dirp, f)).size })) : []
+  const files = fs.existsSync(dirp) ? fs.readdirSync(dirp).filter((f) => f.endsWith('_flow_test.dart') && (!re || re.test(fs.readFileSync(path.join(dirp, f), 'utf8')))).map((f) => ({ f: `integration_test/app_auditor_and_tester/${f}`, b: fs.statSync(path.join(dirp, f)).size })) : []
   const runners = Array.from({ length: n }, () => ({ files: [], bytes: 0 }))
   for (const x of files.sort((p, q) => q.b - p.b)) { const r = runners.reduce((m, r) => (r.bytes < m.bytes ? r : m)); r.files.push(x.f); r.bytes += x.b }
   return JSON.stringify(runners.map((r) => r.files))
@@ -1188,14 +1236,24 @@ function measureDevices(sdk) {
     ...emus.map((n) => ({ kind: 'emulator', name: n, mb: treeMB(rows, mem, (r) => /\bqemu|\bemulator/i.test(r.exe) && new RegExp(`-avd\\s+${n}(\\s|$)`).test(r.cmd)) }))]
 }
 // capacity <kind> [--max <n>] [--beside <kind,kind,…>] — how many fit now, with what runs beside them already counted
-export function capacityFor(kind, availableMB, max = 99, besideKinds = []) {
+// CPU, beside memory, for agents without a device: a running emulator needs the host's CPU at once — its 2 cores and its
+// rendering (EMU_HOST_CORES) — and a test writer's compile keeps about one core busy. While an af-… emulator runs, at most
+// cores − 3 per emulator writers run at once (at least 1). Every flutter command also runs at low priority (nice -n 10 in
+// the workflow), so what is left over goes to the emulator first.
+export const EMU_HOST_CORES = 3
+export function capacityFor(kind, availableMB, max = 99, besideKinds = [], cpu = null) {
   if (!Number.isInteger(max) || max < 0) throw new Error(`capacity: --max must be a whole number, got "${max}"`)
-  const each = cost(kind), besideMB = besideKinds.reduce((t, k) => t + cost(k).mb, 0)
-  return { kind, availableMB, reserveMB: RESERVE_MB, besideMB, eachMB: each.mb, basis: each.basis, count: fit(availableMB - besideMB, each.mb, max) }
+  const each = cost(kind), besideMB = besideKinds.reduce((t, k) => t + cost(k).mb, 0), byMemory = fit(availableMB - besideMB, each.mb, max)
+  const byCores = kind === 'writer' && cpu && cpu.emulators > 0 ? Math.max(1, cpu.cores - EMU_HOST_CORES * cpu.emulators) : null
+  return { kind, availableMB, reserveMB: RESERVE_MB, besideMB, eachMB: each.mb, basis: each.basis, count: byCores === null ? byMemory : Math.min(byMemory, byCores),
+    ...(byCores === null ? {} : { coresBasis: `${cpu.cores} cores − ${EMU_HOST_CORES} for each of ${cpu.emulators} running emulator(s) = ${byCores} writer(s) at most` }) }
 }
+// the plugin's emulators running now: its qemu process, started with -avd af-…
+export const runningEmulators = (rows) => rows.filter((r) => /qemu-system/i.test(path.basename(r.exe.replace(/\\/g, '/'))) && /-avd\s+af-/.test(r.cmd)).length
 function capacity(a) {
   const o = optOf(a), m = o('--max')
-  return JSON.stringify(capacityFor(a[0], freeMB(), m === null ? 99 : /^\d+$/.test(m) ? Number(m) : m, (o('--beside') || '').split(',').filter(Boolean)))
+  const cpu = a[0] === 'writer' ? { cores: os.availableParallelism(), emulators: runningEmulators(processRows()) } : null
+  return JSON.stringify(capacityFor(a[0], freeMB(), m === null ? 99 : /^\d+$/.test(m) ? Number(m) : m, (o('--beside') || '').split(',').filter(Boolean), cpu))
 }
 // make-room's note of what each device took while it ran — the figure recorded, or why not
 export const noteMeasured = (measured) => measured.map((m) => `${m.name}: ${m.mb} MB while running${recordCost(m.kind, m.mb) ? ' (recorded)' : ' (not recorded: its processes were not found)'}`)
@@ -1237,6 +1295,79 @@ function makeRoom(a) {
   if (kind && after < needFor(kind)) throw new Error(`NOT ENOUGH MEMORY: ${text}; ${needFor(kind)} MB needed: ${cost(kind).basis} + ${RESERVE_MB} MB always kept free — do not start the device; record it with untested and go on without it`)
   return text
 }
+// The guest's CPU busy share between two /proc/stat "cpu" lines (user nice system idle iowait irq softirq steal): steal
+// counts as busy — it is the host taking the emulator's CPU away.
+export function cpuBusy(a, b) {
+  const f = (l) => String(l).trim().split(/\s+/).slice(1, 9).map(Number), x = f(a), y = f(b), d = y.map((v, i) => v - (x[i] || 0))
+  const total = d.reduce((t, v) => t + v, 0), idle = d[3] + (d[4] || 0)
+  return total > 0 ? Math.round((100 * (total - idle)) / total) : 0
+}
+// Settled: two 3 s samples in a row at most 50% busy (with 2 cores, one core's worth). A cold boot reports
+// sys.boot_completed while it still optimizes packages and starts services for minutes; an app launched into that misses
+// Android's 5 s input deadline. At most maxS seconds — then the run goes on and says so.
+export const SETTLE = { busyPct: 50, samples: 2, maxS: 180 }
+export function settleLoop(sample, maxS = SETTLE.maxS, clock = Date.now) {
+  const t0 = clock(), samples = []
+  while (clock() - t0 < maxS * 1000) {
+    const b = sample()
+    if (b === null) { sleepMs(2000); continue }
+    samples.push(b)
+    if (samples.length >= SETTLE.samples && samples.slice(-SETTLE.samples).every((x) => x <= SETTLE.busyPct)) return { settled: true, seconds: Math.round((clock() - t0) / 1000), busy: samples }
+  }
+  return { settled: false, seconds: Math.round((clock() - t0) / 1000), busy: samples }
+}
+function settle(adb, serial, maxS) {
+  return settleLoop(() => { const l = run1(adb, ['-s', serial, 'shell', 'head -n 1 /proc/stat; sleep 3; head -n 1 /proc/stat'], { timeout: 20000 }).split('\n').filter((x) => x.startsWith('cpu ')); return l.length === 2 ? cpuBusy(l[0], l[1]) : null }, maxS)
+}
+// what draws the emulator's screen: the GPU's name, or SwiftShader (software, on the CPU)
+const renderer = (adb, serial) => (run1(adb, ['-s', serial, 'shell', 'dumpsys SurfaceFlinger | grep -m 1 GLES'], { timeout: 30000 }).trim().replace(/^GLES:\s*/, '') || 'unknown')
+const runningSerial = (sdk, avd) => run1(sdkTool(sdk, 'adb'), ['devices'], { timeout: 15000 }).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd) || ''
+// A child started detached and never waited on stays a zombie once it exits: "exited" is gone or Z (POSIX); gone (Windows)
+const exited = (pid) => (process.platform === 'win32' ? !pidAlive(pid) : /^(Z|$)/.test(run1('ps', ['-o', 'stat=', '-p', String(pid)]).trim()))
+// Starts an emulator (the one process allowed to keep running — a window, like the Simulator app) and waits for it to
+// boot (≤ 300 s). Its output goes to ~/.app-factory/emulator-<avd>.log. One that exits at once with -gpu auto (a GPU or
+// driver it cannot use) is started once more with software rendering.
+function bootEmulator(sdk, avd, extra = []) {
+  const logf = path.join(path.dirname(costsFile()), `emulator-${avd}.log`); fs.mkdirSync(path.dirname(logf), { recursive: true })
+  const start = (env) => { const fd = fs.openSync(logf, 'w'), p = spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, ...extra, '-no-snapshot-save', '-no-audio', ...emulatorFlags(env)], { detached: true, stdio: ['ignore', fd, fd] }); p.unref(); fs.closeSync(fd); return p }
+  const tail = () => { try { return fs.readFileSync(logf, 'utf8').trim().split('\n').slice(-5).join(' | ') } catch { return '' } }
+  const t0 = Date.now()
+  let p = start(process.env), soft = false, serial = ''
+  for (const until = t0 + 300000; Date.now() < until && !serial; ) {
+    sleepMs(2000)
+    if (exited(p.pid)) {
+      if (soft || emulatorFlags().at(-1) !== 'auto') throw new Error(`${avd} exited at start: ${tail()} — record it with untested android`)
+      soft = true; p = start({ ...process.env, APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }); continue
+    }
+    const x = runningSerial(sdk, avd)
+    if (x && run1(sdkTool(sdk, 'adb'), ['-s', x, 'shell', 'getprop', 'sys.boot_completed'], { timeout: 15000 }).trim() === '1') serial = x
+  }
+  if (!serial) throw new Error(`${avd} did not boot within 5 minutes: ${tail()} — record it with untested android`)
+  return { serial, bootSeconds: Math.round((Date.now() - t0) / 1000), ...(soft ? { gpuFallback: '-gpu auto exited at start; started with swiftshader_indirect (software)' } : {}) }
+}
+// emulator <af-…> --root <project> [--sdk <dir>] — the one way a run starts the Android emulator. One already running is
+// used as it is; otherwise room is made (make-room --for android-runner: NOT ENOUGH MEMORY when it does not fit with
+// 1 GB kept free), 6 GB of disk checked, it is started and booted. Either way it is settled before the serial is returned.
+function emulatorCmd(a) {
+  const o = optOf(a), avd = a[0], sdk = o('--sdk') || findTools().androidSdk
+  if (!avd || !avd.startsWith('af-')) throw new Error('emulator <af-… avd> --root <project> [--sdk <dir>] — only the plugin\'s own emulators')
+  if (!sdk) throw new Error('no Android SDK found — pass --sdk')
+  let serial = runningSerial(sdk, avd), boot = { started: false }
+  if (!serial) {
+    makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', 'android-runner'])
+    const avdHome = path.join(os.homedir(), '.android'), st = fs.statfsSync(fs.existsSync(avdHome) ? avdHome : os.homedir()), gb = Math.floor((st.bavail * st.bsize) / 1073741824)
+    if (gb < 6) throw new Error(`NOT ENOUGH DISK: ${gb} GB free, 6 GB needed — do not start the emulator; record it with untested android`)
+    boot = { started: true, ...bootEmulator(sdk, avd) }
+    serial = boot.serial
+  }
+  const adb = sdkTool(sdk, 'adb')
+  return JSON.stringify({ serial, avd, ...boot, settle: settle(adb, serial), renderer: renderer(adb, serial) })
+}
+// The system image an AVD was made from, as sdkmanager names it — config.ini's image.sysdir.1
+// (system-images/android-35/google_apis/x86_64/ → system-images;android-35;google_apis;x86_64); "" when there is none
+export const avdImageOf = (configIni) => { const m = String(configIni).match(/^image\.sysdir\.1\s*=\s*(.+)$/m); return m ? m[1].trim().replace(/[\\/]+$/, '').split(/[\\/]+/).join(';') : '' }
+const avdHomeDir = () => process.env.ANDROID_AVD_HOME || path.join(process.env.ANDROID_USER_HOME || path.join(os.homedir(), '.android'), 'avd')
+
 function deviceReset(a) {
   const o = optOf(a), dev = a[0], platform = o('--platform'), app = o('--app'), sdk = o('--sdk') || findTools().androidSdk
   if (!dev || !platform) throw new Error('device-reset <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>]')
@@ -1259,13 +1390,9 @@ function deviceReset(a) {
   for (const until = Date.now() + 60000; Date.now() < until && run1(adb, ['devices'], quick).includes(dev); ) sleepMs(1000)
   // the same memory floor as a first boot: an emulator booted into too little memory freezes the computer, not the app
   makeRoom(['--sdk', sdk, '--for', 'emulator'])
-  // the emulator is the one process allowed to keep running (a window, like the Simulator app)
-  spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, '-wipe-data', '-no-snapshot-load', '-no-audio', ...emulatorFlags()], { detached: true, stdio: 'ignore' }).unref()
-  run1(adb, ['wait-for-device'], { timeout: 180000 })
-  let serial = ''
-  for (const until = Date.now() + 300000; Date.now() < until && !serial; ) { sleepMs(2000); serial = run1(adb, ['devices'], quick).split('\n').map((l) => l.split('\t')[0].trim()).find((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd && run1(adb, ['-s', x, 'shell', 'getprop', 'sys.boot_completed'], quick).trim() === '1') || '' }
-  if (!serial) throw new Error(`${avd} did not boot again within 5 minutes after the reset — record it with untested android`)
-  return `reset ${avd}: ${killed.length} process(es) driving it stopped, emulator stopped, started with its data wiped (apps, caches, temp files), booted as ${serial}; ${mem()} — use that serial from now on`
+  const { serial } = bootEmulator(sdk, avd, ['-wipe-data', '-no-snapshot-load'])
+  const st = settle(adb, serial)
+  return `reset ${avd}: ${killed.length} process(es) driving it stopped, emulator stopped, started with its data wiped (apps, caches, temp files), booted as ${serial}, ${st.settled ? `settled in ${st.seconds} s` : `still busy after ${st.seconds} s (${st.busy.at(-1)}% CPU) — expect it slow`}; ${mem()} — use that serial from now on`
 }
 
 // ── Layout suspects (responsive skill R1, R3, R5, R7, R12) ─────────────────────────────────────────────────
@@ -1306,6 +1433,9 @@ function run([cmd, ...a]) {
   if (cmd === 'probe') return probe(a)
   if (cmd === 'app-restart') return appRestart(a)
   if (cmd === 'device-reset') return deviceReset(a)
+  if (cmd === 'emulator') return emulatorCmd(a)
+  if (cmd === 'settle') { const sdk = optOf(a)('--sdk') || findTools().androidSdk; if (!a[0] || !sdk) throw new Error('settle <serial> [--sdk <dir>]'); return JSON.stringify(settle(sdkTool(sdk, 'adb'), a[0])) }
+  if (cmd === 'avd-image') { if (!a[0]) throw new Error('avd-image <avd>'); try { return avdImageOf(fs.readFileSync(path.join(avdHomeDir(), `${a[0]}.avd`, 'config.ini'), 'utf8')) } catch { return '' } }
   if (cmd === 'make-room') return makeRoom(a)
   if (cmd === 'capacity') return capacity(a)
   if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
@@ -1316,7 +1446,7 @@ function run([cmd, ...a]) {
   if (cmd === 'resume') return resumeRun(a)
   if (cmd === 'stray') return stray(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
   if (cmd === 'unblock') return unblock(a)
-  if (cmd === 'shard') return shard(Number(a[0]), a[1] === '--root' ? path.resolve(a[2]) : process.cwd())
+  if (cmd === 'shard') { const o = optOf(a); return shard(Number(a[0]), path.resolve(o('--root') || '.'), o('--name')) }
   if (cmd === 'claim') {
     const info = { since: now(), pid: claudePid() }
     const h = takeLock(lock(), info, true)
@@ -1772,6 +1902,10 @@ function selftest() {
   const it = 'integration_test/app_auditor_and_tester'
   put0(`${it}/a_flow_test.dart`, 'x'.repeat(900)); put0(`${it}/b_flow_test.dart`, 'x'.repeat(500)); put0(`${it}/c_flow_test.dart`, 'x'.repeat(400)); put0(`${it}/helpers.dart`, 'x'.repeat(9999)); put0('integration_test/app_own_test.dart', 'x'.repeat(5000))
   assert.deepEqual(JSON.parse(run(['shard', '2', '--root', pj])), [[`${it}/a_flow_test.dart`, `${it}/home_flow_test.dart`], [`${it}/b_flow_test.dart`, `${it}/c_flow_test.dart`]])
+  // --name (the nodes a fix changed): only the files with one of those nodes — a file with nothing to run costs a build and an install on a device
+  put0(`${it}/b_flow_test.dart`, "testWidgets('F2 Search N3 N4', (t) async {});"); put0(`${it}/c_flow_test.dart`, "testWidgets('F3 Settings N13', (t) async {});")
+  assert.deepEqual(JSON.parse(run(['shard', '1', '--root', pj, '--name', '\\b(N3|N9)\\b'])), [[`${it}/b_flow_test.dart`]], 'N3 is in b; N13 in c is not N3')
+  assert.deepEqual(JSON.parse(run(['shard', '1', '--root', pj, '--name', '\\b(N9)\\b'])), [[]])
 
   // tree + affected: an existing app's tree registers nodes and branches; a changed file maps to the branches that list it
   const pa = fs.mkdtempSync(path.join(os.tmpdir(), 'aff-'))
@@ -2277,9 +2411,38 @@ function selftest() {
     assert.throws(() => run(['device-reset', 'FAKE-UDID-1234', '--platform', 'ios']), MAC ? /not one of the plugin's simulators/ : /exist only on macOS/)
     assert.equal(pidAlive(fake.pid), true, 'a process driving a device that is not the plugin\'s is never killed'); fake.kill()
   }
-  assert.deepEqual(emulatorFlags('linux'), ['-memory', '2048', '-cores', '2', '-gpu', 'swiftshader'])
-  assert.deepEqual(emulatorFlags('darwin'), ['-memory', '2048', '-cores', '2'])
-  assert.deepEqual(emulatorFlags('win32'), ['-memory', '2048', '-cores', '2'])
+  // the emulator: -gpu auto on every OS (the host GPU, else software), software forced only by the user's knob
+  assert.deepEqual(emulatorFlags({}), ['-memory', '2048', '-cores', '2', '-gpu', 'auto'])
+  assert.deepEqual(emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }).slice(-2), ['-gpu', 'swiftshader_indirect'])
+  assert.throws(() => emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'auto -wipe-data' }), /must be an emulator -gpu mode/)
+  // settled: two 3 s samples in a row ≤ 50% busy; steal (the host taking the CPU) counts as busy
+  assert.equal(cpuBusy('cpu  100 0 100 800 0 0 0 0 0 0', 'cpu  150 0 150 900 0 0 0 0 0 0'), 50)
+  assert.equal(cpuBusy('cpu  0 0 0 0 0 0 0 0', 'cpu  10 0 10 20 0 0 0 60 0 0'), 80, 'steal is busy')
+  assert.equal(cpuBusy('cpu  0 0 0 0 0 0 0 0', 'cpu  0 0 0 50 50 0 0 0'), 0, 'iowait is idle')
+  { let t = 0; const seq = [95, 80, 40, 70, 30, 20, 10], clock = () => t, sample = () => { t += 3000; return seq.shift() }
+    assert.deepEqual(settleLoop(sample, 180, clock), { settled: true, seconds: 18, busy: [95, 80, 40, 70, 30, 20] }) }
+  { let t = 0; assert.deepEqual(settleLoop(() => { t += 3000; return 90 }, 9, () => t), { settled: false, seconds: 9, busy: [90, 90, 90] }, 'never settled: it goes on after maxS') }
+  // Android's dialogs: the focused window names the process (taken from a real emulator's dumpsys window and uiautomator dump)
+  assert.deepEqual(systemDialog('  mCurrentFocus=Window{47bbcea u0 Application Not Responding: com.livestreetview.live_street_view}\n  mFocusedApp=ActivityRecord{a41604e u0 com.google.android.permissioncontroller/.GrantPermissionsActivity t9}'), { kind: 'not responding', process: 'com.livestreetview.live_street_view' })
+  assert.deepEqual(systemDialog('mCurrentFocus=Window{1a2b u0 Application Error: com.android.systemui}'), { kind: 'stopped', process: 'com.android.systemui' })
+  assert.equal(systemDialog('mCurrentFocus=Window{5c u0 com.example.app/com.example.app.MainActivity}'), null)
+  const dump = '<node index="0" text="Close app" resource-id="android:id/aerr_close" class="android.widget.Button" package="android" clickable="true" bounds="[70,1138][1010,1264]" /><node index="1" text="Wait" resource-id="android:id/aerr_wait" class="android.widget.Button" package="android" clickable="true" bounds="[70,1264][1010,1390]" />'
+  assert.deepEqual(buttonCenter(dump, 'android:id/aerr_wait'), [540, 1327]); assert.deepEqual(buttonCenter(dump, 'android:id/aerr_close'), [540, 1201]); assert.equal(buttonCenter(dump, 'android:id/aerr_mute'), null)
+  assert.equal(whose('com.example.app', 'com.example.app'), 'app'); assert.equal(whose('com.example.app:remote', 'com.example.app'), 'app')
+  assert.equal(whose('com.android.systemui', 'com.example.app'), 'other'); assert.equal(whose('com.example.application', 'com.example.app'), 'other')
+  // the AVD's system image, as sdkmanager names it — an older AVD from the Play Store image is made again
+  assert.equal(avdImageOf('hw.cpu.ncore=2\nimage.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n'), 'system-images;android-35;google_apis_playstore;x86_64')
+  assert.equal(avdImageOf('image.sysdir.1 = system-images\\android-35\\google_apis\\x86_64\\\r\n'), 'system-images;android-35;google_apis;x86_64'); assert.equal(avdImageOf('hw.lcd.density=420'), '')
+  // CPU: while an emulator runs, writers ≤ cores − 3 per emulator (at least 1), and never more than memory allows
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).count, 5)
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 4, emulators: 1 }).count, 1)
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 2, emulators: 1 }).count, 1, 'at least one')
+  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 0 }).count, 52, 'no emulator: memory decides')
+  assert.equal(capacityFor('writer', 3500, 99, [], { cores: 32, emulators: 1 }).count, 2, 'memory still caps it')
+  assert.match(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).coresBasis, /8 cores − 3 for each of 1 running emulator\(s\) = 5/)
+  assert.equal(runningEmulators([{ exe: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64', cmd: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd af-standard -memory 2048' }, { exe: 'C:\\sdk\\emulator\\qemu\\windows-x86_64\\qemu-system-x86_64.exe', cmd: 'qemu-system-x86_64.exe -avd af-standard' }, { exe: '/sdk/emulator/qemu/qemu-system-aarch64', cmd: 'qemu-system-aarch64 -avd Pixel_8' }, { exe: '/usr/bin/vim', cmd: 'vim -avd af-x' }]), 2, 'only the plugin\'s af-… emulators')
+  // flutter commands run at low priority (nice -n 10) on every OS — under Git Bash on Windows too — so the emulator is served first
+  assert.ok(+sh(`nice -n 10 "${process.execPath}" -e "console.log(require('os').getPriority())"`, { encoding: 'utf8' }).trim() > 0, 'nice lowers the priority')
   return 'selftest ok'
 }
 
@@ -2289,7 +2452,7 @@ if (direct) try {
   const argv = process.argv.slice(2)
   // Device commands never write state and can take minutes (device-reset waits for a boot): outside the write lock,
   // which other writers take over after 30 s.
-  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
+  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'app-restart', 'device-reset', 'emulator', 'settle', 'avd-image', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
 } catch (e) {
   console.error(`pipeline: ${e.message}`)
   process.exit(1)

@@ -37,7 +37,7 @@ export function find(env = process.env, platform = process.platform, arch = proc
     flutter: (() => { const f = onPath('flutter', env, platform); return f && fwd(f) })(),
     androidSdk: sdk && fwd(sdk),
     javaHome: java && fwd(java),
-    androidImage: `system-images;android-35;google_apis_playstore;${arch === 'arm64' ? 'arm64-v8a' : 'x86_64'}`,
+    androidImage: `system-images;android-35;google_apis;${arch === 'arm64' ? 'arm64-v8a' : 'x86_64'}`,
   }
 }
 

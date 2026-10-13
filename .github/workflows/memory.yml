@@ -6,7 +6,7 @@
 name: memory
 on:
   push:
-    branches: [ci-memory]
+    branches: [ci-memory, ci-emulator]
   workflow_dispatch:
 permissions:
   contents: write
