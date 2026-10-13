@@ -55,7 +55,7 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: the test app, and one test writer's CPU
         run: |
-          flutter create -q --org com.afci --project-name emuapp "$RUNNER_TEMP/emuapp"
+          flutter create --org com.afci --project-name emuapp "$RUNNER_TEMP/emuapp" > /dev/null
           cp .github/emucheck/MainActivity.kt "$RUNNER_TEMP/emuapp/android/app/src/main/kotlin/com/afci/emuapp/MainActivity.kt"
           cd "$RUNNER_TEMP/emuapp"
           GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx2000m -Dkotlin.daemon.jvm.options=-Xmx1500m" flutter build apk --debug
@@ -89,7 +89,7 @@ jobs:
           merge-multiple: true
       - name: commit the results to ci-emulator-results
         run: |
-          mkdir r && cp results/* r/ 2>/dev/null; cd r
+          mkdir r && { cp results/* r/ 2>/dev/null || echo "no results were uploaded"; }; cd r
           echo "${{ github.sha }}" > source-commit
           echo "${{ needs.emulator.result }}" > check-result
           git init -q && git add -A

@@ -2442,7 +2442,8 @@ function selftest() {
   assert.match(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).coresBasis, /8 cores − 3 for each of 1 running emulator\(s\) = 5/)
   assert.equal(runningEmulators([{ exe: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64', cmd: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd af-standard -memory 2048' }, { exe: 'C:\\sdk\\emulator\\qemu\\windows-x86_64\\qemu-system-x86_64.exe', cmd: 'qemu-system-x86_64.exe -avd af-standard' }, { exe: '/sdk/emulator/qemu/qemu-system-aarch64', cmd: 'qemu-system-aarch64 -avd Pixel_8' }, { exe: '/usr/bin/vim', cmd: 'vim -avd af-x' }]), 2, 'only the plugin\'s af-… emulators')
   // flutter commands run at low priority (nice -n 10) on every OS — under Git Bash on Windows too — so the emulator is served first
-  assert.ok(+sh(`nice -n 10 "${process.execPath}" -e "console.log(require('os').getPriority())"`, { encoding: 'utf8' }).trim() > 0, 'nice lowers the priority')
+  { const mine = os.getPriority(), niced = +sh(`nice -n 10 "${process.execPath}" -e "console.log(require('os').getPriority())"`, { encoding: 'utf8' }).trim()
+    assert.ok(niced > mine, `nice lowers the priority below the caller's: caller ${mine}, under nice ${niced}`) }
   return 'selftest ok'
 }
 
