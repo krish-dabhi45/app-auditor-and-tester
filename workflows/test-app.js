@@ -35,6 +35,7 @@ const DEVICES = obj(['ios', 'android', 'freeMemoryMB', 'reserveMB', 'iosSlots', 
 const EXPLORE = obj(['seen', 'missed', 'added', 'filed'], { seen: int, missed: strs, added: strs, filed: strs })
 const WRITE = withStatus(obj(['responsiveTests', 'deviceOnly', 'flowTest', 'filed'], { responsiveTests: int, deviceOnly: strs, flowTest: str, filed: strs }))
 const GATE = obj(['ok', 'summary'], { ok: bool, summary: str })
+const ANDROID_SETUP = obj(['base', 'serials', 'shards'], { base: str, serials: strs, shards: { type: 'array', items: strs } })
 const ROUND_SETUP = obj(['base', 'shards', 'name', 'runTests'], { base: str, shards: { type: 'array', items: strs }, name: str, runTests: bool })
 const RUNNER = withStatus(obj(['testsRun', 'passed', 'failed', 'testsFixed', 'filed', 'blocked', 'resolved'], { testsRun: int, passed: int, failed: int, testsFixed: strs, filed: strs, blocked: strs, resolved: strs }))
 const MERGE = withStatus(obj(['merged', 'rejected'], { merged: strs, rejected: strs }))
@@ -263,6 +264,14 @@ const ON = {
 // after every launch: wait-app returns as soon as the app is up — never a fixed pause, which waits the whole time on a fast
 // device and not long enough on a slow one (a Linux audit spent 27 min in 368 of them)
 const WAIT = (platform) => `\`${P} wait-app ${platform === 'ios' ? '<udid>' : '<serial>'} --platform ${platform} --app ${platform === 'ios' ? setup.bundleId : setup.applicationId}\` (it returns as soon as the app is up; "ready": false → probe). Never pause a fixed time (sleep N, or timeout N with tail -f on /dev/null — the guard refuses one of 5 s or more): after a launch wait-app, after a tap that should change the screen probe`
+// Android work on several emulators side by side: a setup step starts them (pipeline.mjs emulator --count: extra -read-only
+// instances of af-standard, one at a time, while one more fits in memory with 1 GB kept free and 3 CPU cores each), builds
+// the app once and installs it on each; each agent then works on its own serial. Fewer fit → fewer agents, never a failure.
+const ANDROID_MAX = 3
+const isAnd = (d) => d === AND.standard || /^emulator-\d+$/.test(String(d))
+const ON_SERIAL = (serial) => `Android emulator ${serial} — already started and settled by your setup step; use exactly this serial for every adb and flutter command and never start, stop or reset another emulator.`
+const START_ANDROID = (count, kind) => `\`${P} emulator ${AND.standard} --root "${ABS}"${kind === 'emulator' ? ' --for emulator' : ''} --count ${count}\` — run it with the Bash tool's timeout at 600000 ms. It starts up to ${count} emulator(s) side by side — as many as fit (its "count" says how many and why not more) — and settles each: serials = its "serials". It fails with NOT ENOUGH MEMORY or NOT ENOUGH DISK, "did not boot", "exited at start" or "cannot start" → run it once more for "did not boot"/"exited at start"; still failing, or for the others at once: \`${P} untested android "<its message>"\` and return serials [] — a limit of this computer, never a problem in the app`
+const INSTALL_ON = (serial) => `\`${ADB} -s ${serial} uninstall ${setup.applicationId}\` (ignore "not installed"), \`${ADB} -s ${serial} install -r build/app/outputs/flutter-apk/app-debug.apk\``
 const INSTALL_ANDROID = `Fresh install (E2): \`${ADB} -s <serial> uninstall ${setup.applicationId}\` (ignore "not installed"), \`${FLG} build apk --debug\`, then ${GRADLE_STOP}, \`${ADB} -s <serial> install -r build/app/outputs/flutter-apk/app-debug.apk\`, launch with \`${ADB} -s <serial> shell monkey -p ${setup.applicationId} 1\`, then ${WAIT('android')}.`
 // By hand the app stays installed: closed and reopened between steps, reinstalled only when a fresh state is required (E2).
 const LIFECYCLE = (platform) => `Between steps and scenarios close and reopen the app (${platform === 'ios' ? `\`xcrun simctl terminate <udid> ${setup.bundleId}\` then \`xcrun simctl launch <udid> ${setup.bundleId}\`` : `\`${ADB} -s <serial> shell am force-stop ${setup.applicationId}\` then \`${ADB} -s <serial> shell monkey -p ${setup.applicationId} 1\``}), then ${WAIT(platform)} — never reinstall for that; the device stays booted. Reinstall (uninstall, install, launch) only after a device-reset, or to confirm a defect before filing it: reproduce it on a fresh install with only the listed steps — not reproduced → not filed (E2).`
@@ -274,21 +283,25 @@ const worktree = (name, branch) => `remove a leftover one (\`git worktree remove
 // the same time as the others, on a device booted and installed once by one build. Each node's baseline screenshot is
 // taken on its explorer's device, and the fix stage's consistency check compares it on that same device.
 const EXPLORE_ON = SIMS.length ? SIMS.slice(0, N) : AND.standard ? [AND.standard] : []
+const EXPLORE_ANDROID = !SIMS.length && Boolean(AND.standard)
 let explore = null, gate = null, explored = []
 if (AUDIT) {
   phase('Explore + write')
-  const parts = EXPLORE_ON.map((d) => ({ device: d, branches: [], load: 0 }))
-  for (const br of [...map.branches].sort((x, y) => y.nodes.length - x.nodes.length)) { const pt = parts.reduce((m, x) => (x.load < m.load ? x : m), parts[0]); if (pt) { pt.branches.push(br); pt.load += br.nodes.length } }
   // awaited before the writers start: a flutter build and the writers' flutter test runs never overlap in one project
   const exploreSetup = !EXPLORE_ON.length ? null : await agent(
     `${WHERE}
-Prepare exploring: build the app ONCE and install it on every explorer's device. ${SIMS.length ? `\`${FL} build ios --simulator --debug\`; then for each of ${EXPLORE_ON.join(', ')}: boot it (ignore "already booted"), open it (\`open -a Simulator --args -CurrentDeviceUDID <udid>\`), uninstall ${setup.bundleId} (ignore "not installed"), \`xcrun simctl install <udid> "${IOS_APP}"\`, fix the status bar for comparable screenshots (\`xcrun simctl status_bar <udid> override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3\`), and \`npx -y mobilecli agent install --device <udid>\`.` : `${ON.android(AND.standard)} \`${FLG} build apk --debug\`, then ${GRADLE_STOP}, uninstall ${setup.applicationId} (ignore "not installed"), \`${ADB} -s <serial> install -r build/app/outputs/flutter-apk/app-debug.apk\`.`} Then launch the app on each of those devices (the explorers find it running), and last, with the devices up and the app running: \`${P} capacity writer --max ${map.branches.length}\` → writerSlots = its "count" (how many test writers run at once).`,
-    { label: 'explore setup', phase: 'Explore + write', effort: 'low', schema: obj(['writerSlots'], { writerSlots: int }) },
+Prepare exploring: build the app ONCE and install it on every explorer's device. ${SIMS.length ? `\`${FL} build ios --simulator --debug\`; then for each of ${EXPLORE_ON.join(', ')}: boot it (ignore "already booted"), open it (\`open -a Simulator --args -CurrentDeviceUDID <udid>\`), uninstall ${setup.bundleId} (ignore "not installed"), \`xcrun simctl install <udid> "${IOS_APP}"\`, fix the status bar for comparable screenshots (\`xcrun simctl status_bar <udid> override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3\`), and \`npx -y mobilecli agent install --device <udid>\`.` : `${START_ANDROID(Math.min(ANDROID_MAX, map.branches.length), 'emulator')}. Then \`${FLG} build apk --debug\` once, then ${GRADLE_STOP}; on each serial: uninstall ${setup.applicationId} (ignore "not installed"), \`${ADB} -s <serial> install -r build/app/outputs/flutter-apk/app-debug.apk\` — on each serial.`} Then launch the app on each of those devices (the explorers find it running), and last, with the devices up and the app running: \`${P} capacity writer --max ${map.branches.length}\` → writerSlots = its "count" (how many test writers run at once).${EXPLORE_ANDROID ? ' Return serials too.' : ''}`,
+    { label: 'explore setup', phase: 'Explore + write', effort: 'low', schema: obj(['writerSlots'], { writerSlots: int, serials: strs }) },
   )
+  // the explorers' devices: the iPhones, or the emulators the setup started (known only now)
+  const exploreDevices = EXPLORE_ANDROID ? (exploreSetup && exploreSetup.serials || []).filter(Boolean) : EXPLORE_ON
+  if (EXPLORE_ANDROID && exploreSetup) log(`explorers on Android: ${exploreDevices.length} emulator(s) side by side — ${exploreDevices.join(', ') || 'none started'}`)
+  const parts = exploreDevices.map((d) => ({ device: d, branches: [], load: 0 }))
+  for (const br of [...map.branches].sort((x, y) => y.nodes.length - x.nodes.length)) { const pt = parts.reduce((m, x) => (x.load < m.load ? x : m), parts[0]); if (pt) { pt.branches.push(br); pt.load += br.nodes.length } }
   if (EXPLORE_ON.length && exploreSetup === null) log('explore setup returned nothing (the app was not built and installed) — exploring is skipped; nodes have no baseline, so the fix stage\'s consistency check would have nothing to compare')
   const exploreP = !EXPLORE_ON.length || exploreSetup === null ? Promise.resolve([]) : parallel(parts.filter((x) => x.branches.length).map((x, i) => () => asTester(
     `${WHERE}
-You are explorer ${i + 1} of ${parts.filter((y) => y.branches.length).length}, at the same time as the others on their own devices. Your device: ${x.device === AND.standard ? `the Android emulator — ${ON.android(AND.standard)}` : `${ON.ios(x.device)} (${KEY(x.device)})`}. The app is installed; launch it. A node of yours that .pipeline/TREE.md already shows as "seen (…-${KEY(x.device)}.png)" was done by an earlier attempt of this task — skip it. Your branches: ${x.branches.map((br) => `${br.name} (${br.nodes.join(', ')})`).join('; ')} — only their nodes; the other explorers do the rest. Read "${QA}" section 2 and follow it exactly: each of your nodes reached from launch by its "how", its baseline screenshot saved as .pipeline/baseline/<Nn>-${KEY(x.device)}.png (\`${P} node seen <Nn> .pipeline/baseline/<Nn>-${KEY(x.device)}.png\`), \`${P} node missed\` / \`${P} node add\` where the app differs from the tree, and the app's log checked after each node${x.device !== AND.standard ? ` (the iOS executable: ${setup.iosExecutable || 'Runner'})` : ''}. Drive it with the mobile-mcp tools (mobile_list_elements_on_screen, then tap). ${LIFECYCLE(x.device === AND.standard ? 'android' : 'ios')} ${STUCK(x.device === AND.standard ? 'android' : 'ios', x.device === AND.standard ? '<serial>' : x.device, x.device === AND.standard ? setup.applicationId : setup.bundleId)} File what E6 calls a defect (crash, unreachable node, dead end, a Flutter error in the log) — by hand, so with the exact steps. Finish with \`${P} handoff explore-${i + 1} "<seen, missed, added, filed>"\`.`,
+You are explorer ${i + 1} of ${parts.filter((y) => y.branches.length).length}, at the same time as the others on their own devices. Your device: ${isAnd(x.device) ? `the ${ON_SERIAL(x.device)} The app is installed and running on it.` : `${ON.ios(x.device)} (${KEY(x.device)})`}. The app is installed; launch it. A node of yours that .pipeline/TREE.md already shows as "seen (…-${KEY(x.device)}.png)" was done by an earlier attempt of this task — skip it. Your branches: ${x.branches.map((br) => `${br.name} (${br.nodes.join(', ')})`).join('; ')} — only their nodes; the other explorers do the rest. Read "${QA}" section 2 and follow it exactly: each of your nodes reached from launch by its "how", its baseline screenshot saved as .pipeline/baseline/<Nn>-${KEY(x.device)}.png (\`${P} node seen <Nn> .pipeline/baseline/<Nn>-${KEY(x.device)}.png\`), \`${P} node missed\` / \`${P} node add\` where the app differs from the tree, and the app's log checked after each node${!isAnd(x.device) ? ` (the iOS executable: ${setup.iosExecutable || 'Runner'})` : ''}. Drive it with the mobile-mcp tools (mobile_list_elements_on_screen, then tap). ${LIFECYCLE(isAnd(x.device) ? 'android' : 'ios')} ${STUCK(isAnd(x.device) ? 'android' : 'ios', x.device, isAnd(x.device) ? setup.applicationId : setup.bundleId)} File what E6 calls a defect (crash, unreachable node, dead end, a Flutter error in the log) — by hand, so with the exact steps. Finish with \`${P} handoff explore-${i + 1} "<seen, missed, added, filed>"\`.`,
     { label: `explore ${i + 1}`, phase: 'Explore + write', schema: EXPLORE },
   )))
   // one writer per branch, as many at once as fit with the explorers' devices up (1 GB kept free) — no other limit
@@ -372,13 +385,13 @@ Re-check by hand on ${platform === 'ios' ? `${ON.ios(device)} ${`Fresh install: 
 // what only Android has — with the emulator booted throughout; in the fix stage its fixes are re-checked on iOS.
 const runnerPrompt = (r, k, ctx) => `${where(ctx.dir, P)}
 .pipeline/ and TREE.md are in ${ABS} (this checkout may be a worktree of it).
-Test round ${r}, ${ctx.platform === 'ios' ? `iOS runner ${k}` : 'Android runner'}. ${ctx.dir !== ABS ? `This directory is a git worktree of ${ABS} on branch ${ctx.branch}; the other runners work in their own worktrees on their own simulators at the same time. ` : ''}${ctx.why ? `${ctx.why} ` : ''}Read "${QA}" sections 0, 4 and 6, and "${RESP}" R0–R4.
-${ctx.platform === 'ios' ? `Your simulator: ${ON.ios(ctx.device)}` : `Your device: ${ON.android(ctx.device)}`}
-${STUCK(ctx.platform, ctx.platform === 'ios' ? ctx.device : '<serial>', ctx.platform === 'ios' ? setup.bundleId : setup.applicationId)}
-Your test files: ${ctx.files ? ctx.files.join(', ') || 'none' : `\`${P} shard 1${ctx.name ? ` --name '${ctx.name}'` : ''}\` → its one list (the flow test files${ctx.name ? ' with a node that changed' : ''})`}. Run them one file at a time — one command per file, run with the Bash tool's timeout at 600000 ms, so a stalled file shows within 10 minutes and \`stale\` is read between files: ${flow('<file>', ctx.platform === 'ios' ? ctx.device : '<emulator serial>', ctx.name, ctx.platform)}. A command the timeout ended → \`${P} stale\` on its log, then the steps above for that file. ${ctx.name ? `Only the tests whose name matches ${ctx.name} run: the nodes whose files changed since the last run — a test that passed and whose code did not change is never run again. ` : ''}After each run (the first and each re-run of failing tests): \`${P} results "<that run's .json report>" --on ${ctx.platform === 'android' ? 'android' : KEY(ctx.device)}\` — every test case's result on this device goes into .pipeline/TESTCASES.md. Then re-run only the failing tests, by name.${ctx.platform === 'ios' ? ` Your simulator is ${ctx.device === IOS.small ? 'the iPhone SE (375×667, the smallest)' : ctx.device === IOS.large ? 'the iPhone 17 Pro Max (440×956, the largest)' : 'the iPhone 17'}: a test that fails because an element is off the screen, under a bar or the keyboard, squeezed or cut off is a layout defect of the app (R2–R4) — never change the test to tap a position.` : ' On Android a test that fails because an element is under the status bar or the navigation bar (Android 15+ draws edge to edge), under the keyboard, or cut off is a layout defect of the app (R2–R4, R9).'}
+Test round ${r}, ${ctx.platform === 'ios' ? `iOS runner ${k}` : 'Android runner'}. ${ctx.dir !== ABS ? `This directory is a git worktree of ${ABS} on branch ${ctx.branch}; the other runners work in their own worktrees on their own devices at the same time. ` : ''}${ctx.why ? `${ctx.why} ` : ''}Read "${QA}" sections 0, 4 and 6, and "${RESP}" R0–R4.
+${ctx.platform === 'ios' ? `Your simulator: ${ON.ios(ctx.device)}` : `Your device: ${ctx.serial ? ON_SERIAL(ctx.serial) : ON.android(ctx.device)}`}
+${STUCK(ctx.platform, ctx.platform === 'ios' ? ctx.device : ctx.serial || '<serial>', ctx.platform === 'ios' ? setup.bundleId : setup.applicationId)}
+Your test files: ${ctx.files ? ctx.files.join(', ') || 'none' : `\`${P} shard 1${ctx.name ? ` --name '${ctx.name}'` : ''}\` → its one list (the flow test files${ctx.name ? ' with a node that changed' : ''})`}. Run them one file at a time — one command per file, run with the Bash tool's timeout at 600000 ms, so a stalled file shows within 10 minutes and \`stale\` is read between files: ${flow('<file>', ctx.platform === 'ios' ? ctx.device : ctx.serial || '<emulator serial>', ctx.name, ctx.platform)}. A command the timeout ended → \`${P} stale\` on its log, then the steps above for that file. ${ctx.name ? `Only the tests whose name matches ${ctx.name} run: the nodes whose files changed since the last run — a test that passed and whose code did not change is never run again. ` : ''}After each run (the first and each re-run of failing tests): \`${P} results "<that run's .json report>" --on ${ctx.platform === 'android' ? 'android' : KEY(ctx.device)}\` — every test case's result on this device goes into .pipeline/TESTCASES.md. Then re-run only the failing tests, by name.${ctx.platform === 'ios' ? ` Your simulator is ${ctx.device === IOS.small ? 'the iPhone SE (375×667, the smallest)' : ctx.device === IOS.large ? 'the iPhone 17 Pro Max (440×956, the largest)' : 'the iPhone 17'}: a test that fails because an element is off the screen, under a bar or the keyboard, squeezed or cut off is a layout defect of the app (R2–R4) — never change the test to tap a position.` : ' On Android a test that fails because an element is under the status bar or the navigation bar (Android 15+ draws edge to edge), under the keyboard, or cut off is a layout defect of the app (R2–R4, R9).'}
 For each failing test (read the test and the code, never guess): the test does not match the app's baseline behaviour → fix the test (integration_test/app_auditor_and_tester/ only); the app is wrong → a finding (section 4, E6, with \`--test "<the test's name as the log prints it>"\` and its failure line); it needs what the run does not have → blocked (section 6). ${SEVERITY}
 Resolve every open finding whose test now passes: \`${P} finding resolve <Xn> "<test name> passes on ${ctx.platform}"\`. A finding "awaiting a device test" whose test you ran and that still fails: \`${P} finding reopen <Xn> "<test name> still fails on ${ctx.platform}: <the failure line>"\`.
-Before finishing: ${ctx.platform === 'android' ? `${GRADLE_STOP} — the emulator stays; ` : ''}\`${P} scope <base> integration_test/app_auditor_and_tester/** ${BUILD_NOISE.join(' ')}\` (base = \`git rev-parse HEAD\` when you started) must print "in scope"; then \`${COMMIT_OWN('integration_test/app_auditor_and_tester', `app-auditor-and-tester: qa ${r} ${ctx.platform} ${k}`)}\`. Finish with \`${P} handoff test-${ctx.platform}${ctx.platform === 'ios' ? `-${k}` : ''} "<tests run, passed, failed, tests fixed, filed, blocked, resolved>"\`. ${STATUS_LAST}`
+Before finishing: ${ctx.platform === 'android' ? (ctx.parallel ? 'do not stop Gradle — the other runners are still building; it is stopped once after all of you, and the emulator stays; ' : `${GRADLE_STOP} — the emulator stays; `) : ''}\`${P} scope <base> integration_test/app_auditor_and_tester/** ${BUILD_NOISE.join(' ')}\` (base = \`git rev-parse HEAD\` when you started) must print "in scope"; then \`${COMMIT_OWN('integration_test/app_auditor_and_tester', `app-auditor-and-tester: qa ${r} ${ctx.platform} ${k}`)}\`. Finish with \`${P} handoff test-${ctx.platform}${ctx.platform === 'ios' || ctx.parallel ? `-${k}` : ''} "<tests run, passed, failed, tests fixed, filed, blocked, resolved>"\`. ${STATUS_LAST}`
 
 const setupRound = (r, prevBase, n) => agent(
   `${WHERE}
@@ -391,9 +404,9 @@ Return base, shards, name and runTests=true.`,
   { label: `test setup r${r}`, phase: 'Test', schema: ROUND_SETUP, effort: 'low' },
 )
 // branches into the main checkout, each checked against the files it may change
-const merge = (r, items) => agent(
+const merge = (r, items, start = `qa r${r} start`, after = '') => agent(
   `${WHERE}
-Merge round ${r} into ${ABS}. Base: the "app-auditor-and-tester: qa r${r} start" commit. For each branch — ${items.map((x) => `${x.branch} (allowed: ${x.allowed.join(' ')})`).join('; ')}: \`${P} scope <base>..<branch> <its allowed globs> ${BUILD_NOISE.join(' ')}\` — in scope → \`git merge --no-ff -q -m "merge <branch>" <branch>\`; out of scope or a conflict → do not merge it (\`git merge --abort\` if needed) and file \`${P} finding add - major --kind test --os both --impact "some test results of this run could not be merged, so they are missing from the report" "<branch> not merged: <scope or conflict output>"\`. Then remove their worktrees (\`git worktree remove --force <dir>\`) and delete the merged branches. Then \`${P} handoff merge "<merged, rejected>"\`. ${STATUS_LAST}`,
+Merge round ${r} into ${ABS}. Base: the "app-auditor-and-tester: ${start}" commit. For each branch — ${items.map((x) => `${x.branch} (allowed: ${x.allowed.join(' ')})`).join('; ')}: \`${P} scope <base>..<branch> <its allowed globs> ${BUILD_NOISE.join(' ')}\` — in scope → \`git merge --no-ff -q -m "merge <branch>" <branch>\`; out of scope or a conflict → do not merge it (\`git merge --abort\` if needed) and file \`${P} finding add - major --kind test --os both --impact "some test results of this run could not be merged, so they are missing from the report" "<branch> not merged: <scope or conflict output>"\`. Then remove their worktrees (\`git worktree remove --force <dir>\`) and delete the merged branches. ${after ? `${after} ` : ''}Then \`${P} handoff merge "<merged, rejected>"\`. ${STATUS_LAST}`,
   { label: `merge r${r}`, phase: 'Test', schema: MERGE, effort: 'low' },
 )
 // where a later step starts: a commit, and the --name filter of the flow tests whose nodes changed since a base
@@ -408,11 +421,22 @@ const QA_SPLIT = QA_SIMS.length >= 3 ? [[1, 2, 7, 6], [3, 4, 8, 6], [5, 9, 6]] :
 // senior QA records each scenario as it finishes; an attempt that stopped (an API stall, a restart — a Linux audit lost
 // 83 min redoing two whole attempts) is continued, not redone
 const RESUME = (key) => `First \`${P} scenario list ${key}\`: a scenario it lists was finished by an earlier attempt of this task — do not do it again, report it as done. When you finish a scenario, record it before starting the next: \`${P} scenario done ${key} <n> "<what you checked; ids filed>"\`.`
-const androidQa = () => asTester(
+// senior QA on Android: its scenarios split across the emulators the setup started (the largest-font pass is scenario 11)
+const ANDROID_SC = RUN_IOS ? [5, 7, 8, 9, 10, 11] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+const scText = (n, serial) => (n === 5 ? 'scenario 5 (navigation) with the system back button and the back gesture on every node, and on every node check R2 against the status bar and the navigation bar (edge to edge)'
+  : n === 11 ? `scenario 11: set the largest font size once (\`${ADB} -s ${serial} shell settings put system font_scale 2.0\`), close and reopen the app, visit every node of the tree, and set it back (\`… font_scale 1.0\`)`
+  : `scenario ${n} the Android way section 8 gives`)
+const androidQaSetup = () => agent(
   `${WHERE}
-You are the senior QA tester on Android${RUN_IOS ? ', after the iOS testers: the journeys were done on iOS, so you check what Android does differently' : ' — the only one (no iOS simulator here)'}: ${ON.android(AND.standard)} ${INSTALL_ANDROID} Read .pipeline/TREE.md, then "${QA}" sections 0, 4 and 8. ${RESUME('android')} The largest-font pass below is scenario 11. ${RUN_IOS ? 'Run scenario 5 (navigation) with the system back button and the back gesture on every node, and on every node check R2 against the status bar and the navigation bar (edge to edge); then scenarios 7, 8, 9 and 10 the Android way section 8 gives;' : 'Run all ten scenarios of section 8 the Android way (5 with the system back button and the back gesture);'} then set the largest font size once (\`${ADB} -s <serial> shell settings put system font_scale 2.0\`), close and reopen the app, visit every node of the tree, and set it back (\`… font_scale 1.0\`). ${LIFECYCLE('android')} ${STUCK('android', '<serial>', setup.applicationId)} File only what E6 calls a defect; you do not change app code. ${SEVERITY} Finish with \`${P} handoff senior-qa-android "<scenarios, filed>"\`. ${STATUS_LAST}`,
-  { label: 'senior QA Android', phase: 'Android', schema: QA_RESULT, effort: 'high' },
+Prepare senior QA on Android: ${START_ANDROID(Math.min(ANDROID_MAX, ANDROID_SC.length), 'emulator')}. Then \`${FLG} build apk --debug\` once in ${ABS}, then ${GRADLE_STOP}; on each serial: ${INSTALL_ON('<serial>')}. Return serials.`,
+  { label: 'senior QA Android setup', phase: 'Android', effort: 'low', schema: obj(['serials'], { serials: strs }) },
 )
+const androidQa = (serial, scen, i, n) => asTester(
+  `${WHERE}
+You are senior QA tester ${i + 1} of ${n} on Android${n > 1 ? ', at the same time as the others on their own emulators' : ''}${RUN_IOS ? ' — the journeys were done on iOS, so you check what Android does differently' : ' (no iOS simulator here)'}: ${ON_SERIAL(serial)} The app is installed. Fresh install (E2): ${INSTALL_ON(serial)} — the app was built once for this phase, never build it again — then launch it with \`${ADB} -s ${serial} shell monkey -p ${setup.applicationId} 1\` and ${WAIT('android')}. Read .pipeline/TREE.md, then "${QA}" sections 0, 4 and 8. ${RESUME('android')} Run, in order: ${scen.map((x) => scText(x, serial)).join('; ')}. ${LIFECYCLE('android')} ${STUCK('android', serial, setup.applicationId)} File only what E6 calls a defect; you do not change app code. ${SEVERITY} Finish with \`${P} handoff senior-qa-android-${i + 1} "<scenarios, filed>"\`. ${STATUS_LAST}`,
+  { label: n > 1 ? `senior QA Android ${i + 1}` : 'senior QA Android', phase: 'Android', schema: QA_RESULT, effort: 'high' },
+)
+const split = (xs, k) => { const g = Array.from({ length: k }, () => []); xs.forEach((x, i) => g[i % k].push(x)); return g.filter((x) => x.length) }
 
 let testRound = 0, androidQaDone = false, blocking = null, senior = [], probes = null, suspects = null
 let lastIos = AUDIT ? null : setup.iosBase || null, lastAndroid = AUDIT ? null : setup.androidBase || null // the base of the last device run on each platform
@@ -472,18 +496,30 @@ The layout suspects (app-test section 9 step 3), no device: \`${P} layout-lint\`
   // ── AUDIT, Android: every flow test once, then what Android does differently ──
   if (canTest && AND.standard) {
     phase('Android')
-    const as = await mark('android setup A1', 'Android', 'android A1 start', null)
-    if (as && as.base) {
-      const an = await asTester(
-        runnerPrompt('A1', 'android', { platform: 'android', dir: ABS, device: AND.standard, files: null, name: '', why: 'The audit: every flow test runs once on Android.' }),
-        { label: 'test A1 Android runner', phase: 'Android', schema: RUNNER },
-      )
-      log(`Android runner: ${an ? `${an.testsRun} tests, ${an.failed} failed, filed ${an.filed.length}, blocked ${an.blocked.length}` : 'NO RESULT'}`)
-      if (an && an.testsRun > 0) { androidRan = true; lastAndroid = as.base }
-      const q = await androidQa()
-      androidQaDone = Boolean(q)
-      log(`senior QA Android: ${q ? `filed ${q.filed.length}` : 'no result'}`)
-    }
+    // every flow test once, its files split across the emulators that fit with a test build beside each (worktrees, merged)
+    const as = await agent(
+      `${WHERE}
+Prepare the Android test run. 1. \`${GIT_COMMIT} "app-auditor-and-tester: android A1 start"\` in ${ABS}; base = \`git rev-parse HEAD\`. 2. ${START_ANDROID(ANDROID_MAX, 'android-runner')}. 3. \`${P} shard <how many serials you got>\` → shards (one list of flow test files per emulator; drop an empty list and the serial beyond the last list). 4. Only with 2 or more shards: for k = 1..<the number of shards>: ${worktree('a<k>', 'qa-r1-<k+4>')}. Return base, serials and shards.`,
+      { label: 'android setup A1', phase: 'Android', schema: ANDROID_SETUP, effort: 'low' },
+    )
+    const ser = (as && as.serials || []).filter(Boolean), sh = (as && as.shards || []).filter((x) => x.length).slice(0, ser.length), many = sh.length > 1
+    if (as && as.base && ser.length) {
+      log(`Android: ${ser.length} emulator(s) side by side (${ser.join(', ')}); flow tests on ${many ? `${sh.length} at once` : 'one'}`)
+      const runs = await parallel((many ? sh : [null]).map((files, i) => () => asTester(
+        runnerPrompt('A1', many ? i + 1 : 'android', { platform: 'android', dir: many ? `${ABS}.worktrees/a${i + 1}` : ABS, branch: many ? `qa-r1-${i + 5}` : '', device: AND.standard, serial: ser[i], files: many ? files : null, name: '', parallel: many, why: 'The audit: every flow test runs once on Android.' }),
+        { label: many ? `test A1 Android runner ${i + 1}` : 'test A1 Android runner', phase: 'Android', schema: RUNNER },
+      )))
+      runs.forEach((an, i) => log(`Android runner${many ? ` ${i + 1}` : ''}: ${an ? `${an.testsRun} tests, ${an.failed} failed, filed ${an.filed.length}, blocked ${an.blocked.length}` : 'NO RESULT'}`))
+      if (runs.some((an) => an && an.testsRun > 0)) { androidRan = true; lastAndroid = as.base }
+      if (many) await merge('A1', sh.map((_, i) => ({ branch: `qa-r1-${i + 5}`, allowed: ['integration_test/app_auditor_and_tester/**'] })), 'android A1 start', `Last, once every runner is done: ${GRADLE_STOP}.`)
+      // senior QA: its scenarios across the emulators that fit (no build beside them — the app is built once)
+      const qs = await androidQaSetup()
+      const qser = (qs && qs.serials || []).filter(Boolean)
+      const groups = split(ANDROID_SC, Math.max(1, qser.length))
+      const qa = !qser.length ? [] : await parallel(groups.map((scen, i) => () => androidQa(qser[i], scen, i, groups.length)))
+      androidQaDone = qa.some(Boolean)
+      qa.forEach((q, i) => log(`senior QA Android${groups.length > 1 ? ` ${i + 1}` : ''} (scenarios ${groups[i].join(', ')}): ${q ? `filed ${q.filed.length}` : 'no result'}`))
+    } else if (as && as.base) log('no Android emulator could be started — Android is not tested (section 8 says why)')
   }
   // ── AUDIT: the report, then stop — nothing in the app was changed; the user decides on the fix stage ──
   phase('Report')

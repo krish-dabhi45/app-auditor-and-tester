@@ -14,7 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { capacityFor, freeMB, systemDialog, emulatorFlags, avdDir } from './pipeline.mjs'
+import { capacityFor, freeMB, systemDialog, emulatorFlags, avdDir, bootEmulator } from './pipeline.mjs'
 
 const arg = (k) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : null }
 const config = arg('--config'), avd = arg('--avd'), apk = arg('--apk'), pkg = arg('--pkg'), appDir = arg('--app'), out = arg('--out')
@@ -166,6 +166,21 @@ if (config === 'after') {
   adb('shell', 'am', 'force-stop', pkg); await dialogFor(20000, 'none') // the frozen app's leftover dialogs answered first
   const quiet = JSON.parse(pipe('probe', serial, '--platform', 'android', '--app', pkg, '--sdk', sdk))
   check('probe with no dialog: the usual facts, no dialog', !quiet.dialog && quiet.device === true, quiet)
+}
+
+// 5. after: several emulators side by side. The plugin asks for 2; on this runner its CPU rule (3 cores per emulator) allows
+// one — checked live. Then the mechanism itself, started directly: a second -read-only instance of the same AVD boots with
+// its own serial, takes the app and is ready, while the first keeps running.
+if (config === 'after') {
+  const two = JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk, '--for', 'emulator', '--count', '2'))
+  check('emulator --count 2: no second emulator where the CPU cannot carry it, and it says why', report.cores >= 6 ? two.serials.length === 2 : two.serials.length === 1 && /^1 of 2: CPU: \d+ cores, 3 for each emulator/.test(two.count), { serials: two.serials, count: two.count })
+  let b = null
+  try { b = bootEmulator(sdk, avd) } catch (e) { b = { error: String(e.message).slice(0, 300) } }
+  const both = run(adbPath, ['devices'], 15000).split('\n').filter((l) => /^emulator-\d+\s+device/.test(l)).map((l) => l.split('\t')[0])
+  let w2 = null
+  if (b && b.serial) { run(adbPath, ['-s', b.serial, 'install', '-r', apk], 300000); run(adbPath, ['-s', b.serial, 'shell', 'monkey', '-p', pkg, '1']); w2 = JSON.parse(pipe('wait-app', b.serial, '--platform', 'android', '--app', pkg, '--sdk', sdk, '--max', '120')) }
+  check('a second -read-only instance of the same AVD boots beside the first, with its own serial, and runs the app', b && b.serial && b.serial !== serial && both.includes(serial) && both.includes(b.serial) && w2 && w2.ready === true, { second: b, devices: both, waitApp: w2 })
+  if (b && b.serial) run(adbPath, ['-s', b.serial, 'emu', 'kill'])
 }
 
 adb('emu', 'kill')
