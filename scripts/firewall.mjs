@@ -10,6 +10,7 @@
 //   node firewall.mjs selftest
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import assert from 'node:assert/strict'
 import { projectOf, redact } from './redact.mjs'
 
@@ -57,7 +58,7 @@ export function guard(input) {
 }
 
 function selftest() {
-  const tmp = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'fw-'))
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fw-'))
   const proj = path.join(tmp, 'app'), wt = `${proj}.worktrees/ui`
   fs.mkdirSync(path.join(proj, '.pipeline'), { recursive: true }); fs.mkdirSync(wt, { recursive: true })
   const big = Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n')

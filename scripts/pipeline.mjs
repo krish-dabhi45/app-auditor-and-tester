@@ -1586,6 +1586,9 @@ function run([cmd, ...a]) {
 }
 
 function selftest() {
+  // the self-test's shell commands run in bash on every OS — the plugin runs under Git Bash on Windows; cmd.exe would keep
+  // single quotes as part of an argument (`git branch --list 'qa-r*'`) and has no `for … & done`
+  const sh = (c, o = {}) => execSync(c, { shell: 'bash', ...o })
   process.env.PIPELINE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-'))
   assert.equal(run(['init', 'PRD.md']), 'ok: new run')
   assert.match(run(['init', 'PRD.md']), /^reset: the previous attempt stopped before its baseline commit, so it left nothing to keep — not continued; cleared \d+ leftover file\/worktree\/branch; starting fresh$/, 'no baseline recorded (an early stop, or an older plugin version) — never trusted, always cleared')
@@ -1595,7 +1598,7 @@ function selftest() {
   {
     const save0 = process.env.PIPELINE_DIR
     const pi = fs.mkdtempSync(path.join(os.tmpdir(), 'init-'))
-    const gi = (c) => execSync(c, { cwd: pi, stdio: 'ignore' })
+    const gi = (c) => sh(c, { cwd: pi, stdio: 'ignore' })
     const ci = (m) => gi(`git add -A && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m "${m}"`)
     const put = (f, x) => { fs.mkdirSync(path.dirname(path.join(pi, f)), { recursive: true }); fs.writeFileSync(path.join(pi, f), x) }
     process.env.PIPELINE_DIR = path.join(pi, '.pipeline')
@@ -1615,9 +1618,9 @@ function selftest() {
     put('lib/a.dart', 'changed by the user')
     assert.match(run(['init']), /^reset: the app's code changed since the previous attempt's baseline [0-9a-f]{7}: lib\/a\.dart — not continued/, 'an uncommitted change to the app counts, and is named')
     assert.equal(load().findings.length, 0, 'a stale attempt is cleared')
-    assert.ok(!fs.existsSync(`${pi}.worktrees/r1`) && !execSync("git branch --list 'qa-r1-1'", { cwd: pi, encoding: 'utf8' }).trim(), 'its worktree and the plugin branch checked out in it are removed')
-    assert.ok(execSync("git branch --list 'qa-r1-2'", { cwd: pi, encoding: 'utf8' }).trim(), 'a plugin-named branch with no worktree of this project (another app in the same repository) is left alone')
-    assert.ok(execSync('git branch --list app-auditor-and-tester', { cwd: pi, encoding: 'utf8' }).trim(), 'the audit branch is never touched')
+    assert.ok(!fs.existsSync(`${pi}.worktrees/r1`) && !sh("git branch --list 'qa-r1-1'", { cwd: pi, encoding: 'utf8' }).trim(), 'its worktree and the plugin branch checked out in it are removed')
+    assert.ok(sh("git branch --list 'qa-r1-2'", { cwd: pi, encoding: 'utf8' }).trim(), 'a plugin-named branch with no worktree of this project (another app in the same repository) is left alone')
+    assert.ok(sh('git branch --list app-auditor-and-tester', { cwd: pi, encoding: 'utf8' }).trim(), 'the audit branch is never touched')
     assert.ok(fs.existsSync(path.join(pi, '.pipeline/RUN.lock')), 'the run lock setup just took survives the reset')
 
     ci('the user commits'); run(['baseline', 'HEAD']); run(['audit', 'done']); put('.pipeline/AUDIT_REPORT.md', '# the finished report')
@@ -1663,7 +1666,7 @@ function selftest() {
   assert.throws(() => run(['finding', 'add', 'N1', 'huge', 'x']), /critical\|major\|minor/)
   // 20 processes writing at once: none may be lost, finding ids must be unique
   const me = process.argv[1]
-  execSync(`for i in $(seq 1 20); do node "${me}" finding add N1 major --kind layout --os both --impact "the user sees part of the screen cut off" "parallel $i" & done; wait`, { env: process.env })
+  sh(`for i in $(seq 1 20); do node "${me}" finding add N1 major --kind layout --os both --impact "the user sees part of the screen cut off" "parallel $i" & done; wait`, { env: process.env })
   const ids = JSON.parse(fs.readFileSync(file(), 'utf8')).findings.map((f) => f.id)
   assert.equal(ids.length, 21)
   assert.equal(new Set(ids).size, 21)
@@ -1729,7 +1732,7 @@ function selftest() {
   assert.throws(() => run(['report', 'notes', 'x']), /report <cleanup\|run>/)
 
   // scope: a change outside the allowed globs is reported, one inside is not
-  execSync('git init -q && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m base && mkdir -p lib/ui lib/domain && echo a > lib/ui/v.dart', { cwd: root })
+  sh('git init -q && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m base && mkdir -p lib/ui lib/domain && echo a > lib/ui/v.dart', { cwd: root })
   const cwd = process.cwd()
   process.chdir(root)
   try {
@@ -1738,8 +1741,8 @@ function selftest() {
     assert.throws(() => run(['scope', 'HEAD', 'lib/ui/**']), /OUT OF SCOPE \(\d\): .*lib\/domain\/rule\.dart/)
     // a branch is checked before merging: only its committed files count
     const g = 'git -c user.email=a@b -c user.name=t'
-    execSync(`git add -A && ${g} commit -qm base2 && git checkout -qb qa && echo b > lib/ui/v.dart && ${g} commit -qam ui && git checkout -q -`)
-    const base2 = execSync('git rev-parse HEAD', { encoding: 'utf8' }).trim()
+    sh(`git add -A && ${g} commit -qm base2 && git checkout -qb qa && echo b > lib/ui/v.dart && ${g} commit -qam ui && git checkout -q -`)
+    const base2 = sh('git rev-parse HEAD', { encoding: 'utf8' }).trim()
     assert.match(run(['scope', `${base2}..qa`, 'lib/ui/**']), /in scope: 1 changed/)
     assert.throws(() => run(['scope', `${base2}..qa`, 'lib/domain/**']), /OUT OF SCOPE \(1\): lib\/ui\/v\.dart/)
   } finally {
@@ -1748,7 +1751,7 @@ function selftest() {
 
   // stray: only the allowlist may be added after the baseline; the user's earlier files never count
   const pj = fs.mkdtempSync(path.join(os.tmpdir(), 'stray-'))
-  const gg = (c) => execSync(c, { cwd: pj, stdio: 'ignore' })
+  const gg = (c) => sh(c, { cwd: pj, stdio: 'ignore' })
   const put0 = (f, t = 'x') => { fs.mkdirSync(path.dirname(path.join(pj, f)), { recursive: true }); fs.writeFileSync(path.join(pj, f), t) }
   put0('notes-from-user.md'); put0('.gitignore', '.pipeline/\nbuild/\n')
   gg('git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm "app-auditor-and-tester: baseline"')
@@ -1764,7 +1767,7 @@ function selftest() {
 
   // tree + affected: an existing app's tree registers nodes and branches; a changed file maps to the branches that list it
   const pa = fs.mkdtempSync(path.join(os.tmpdir(), 'aff-'))
-  const ga = (c) => execSync(c, { cwd: pa, stdio: 'ignore' })
+  const ga = (c) => sh(c, { cwd: pa, stdio: 'ignore' })
   const put1 = (f, t) => { fs.mkdirSync(path.dirname(path.join(pa, f)), { recursive: true }); fs.writeFileSync(path.join(pa, f), t) }
   const ci = (m) => ga(`git add -A && git -c user.email=t@t -c user.name=t commit -qm "${m}"`)
   const treeDir = process.env.PIPELINE_DIR
@@ -1794,7 +1797,7 @@ function selftest() {
   run(['node', 'seen', 'N1', '.pipeline/screenshots/N1.png']); run(['node', 'missed', 'N4', 'no', 'Settings', 'tab', 'on', 'screen'])
   assert.match(treeText(), /N1 Home.*seen \(\.pipeline\/screenshots\/N1\.png\)/); assert.match(treeText(), /N4 Settings.*NOT REACHED: no Settings tab on screen/)
   assert.throws(() => run(['node', 'add', 'N99', 'screen', 'X', '--', 'y']), /node add <parentId>/)
-  const head = execSync('git rev-parse HEAD', { cwd: pa, encoding: 'utf8' }).trim()
+  const head = sh('git rev-parse HEAD', { cwd: pa, encoding: 'utf8' }).trim()
   const aff = () => JSON.parse(run(['affected', head, '--root', pa]))
   put1('lib/items/detail.dart', 'x2')
   assert.deepEqual(aff().nodes, ['N2', 'N3', 'N5', 'N7']); assert.equal(aff().name, '\\b(N2|N3|N5|N7)\\b')
@@ -2011,11 +2014,11 @@ function selftest() {
   assert.throws(() => run(['tree', tf]), /N7 is the id of "Share", found on the device — give this node an unused id \(N9 or higher\)/); fs.rmSync(tf)
   // affected without --root, from the app folder; and an app in a subfolder of its repository (paths relative to the app)
   const cwd0 = process.cwd(); process.chdir(pa)
-  try { put1('lib/items/detail.dart', 'x3'); assert.deepEqual(JSON.parse(run(['affected', head])).nodes.slice(0, 2), ['N2', 'N3']) } finally { execSync('git checkout -q -- .', { cwd: pa }); process.chdir(cwd0) }
+  try { put1('lib/items/detail.dart', 'x3'); assert.deepEqual(JSON.parse(run(['affected', head])).nodes.slice(0, 2), ['N2', 'N3']) } finally { sh('git checkout -q -- .', { cwd: pa }); process.chdir(cwd0) }
   const mono = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-')), appd = path.join(mono, 'app')
   fs.mkdirSync(path.join(appd, 'lib'), { recursive: true }); fs.writeFileSync(path.join(appd, 'lib/home.dart'), 'a')
-  execSync('git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm base', { cwd: mono })
-  const mbase = execSync('git rev-parse HEAD', { cwd: mono, encoding: 'utf8' }).trim()
+  sh('git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm base', { cwd: mono })
+  const mbase = sh('git rev-parse HEAD', { cwd: mono, encoding: 'utf8' }).trim()
   fs.writeFileSync(path.join(appd, 'lib/home.dart'), 'b')
   assert.equal(JSON.parse(run(['affected', mbase, '--root', appd])).changed, 1)
   process.env.PIPELINE_DIR = treeDir
@@ -2042,7 +2045,7 @@ function selftest() {
   let twice = 0
   for (let k = 0; k < 25; k++) {
     fs.writeFileSync(path.join(raceHome, 'devices.lock'), JSON.stringify({ project: '/p/dead', since: 't', pid: deadPid }))
-    const out = execSync(`for p in a b c; do APP_FACTORY_HOME="${raceHome}" APP_FACTORY_HOLDER=${process.pid} node "${process.argv[1]}" devices claim /p/$p 2>&1 & done; wait`, { encoding: 'utf8' })
+    const out = sh(`for p in a b c; do APP_FACTORY_HOME="${raceHome}" APP_FACTORY_HOLDER=${process.pid} node "${process.argv[1]}" devices claim /p/$p 2>&1 & done; wait`, { encoding: 'utf8' })
     if ((out.match(/devices claimed for/g) || []).length !== 1) twice++
   }
   assert.equal(twice, 0, 'a dead lock was taken by more than one claimer')
@@ -2105,7 +2108,7 @@ function selftest() {
 
   // cleanup: deletes the run's leftovers only; keeps source, state and unknown files; devices only with the lock
   const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'clean-'))
-  const g = (c) => execSync(c, { cwd: proj, stdio: 'ignore' })
+  const g = (c) => sh(c, { cwd: proj, stdio: 'ignore' })
   const put = (f) => { fs.mkdirSync(path.dirname(path.join(proj, f)), { recursive: true }); fs.writeFileSync(path.join(proj, f), 'x') }
   fs.writeFileSync(path.join(proj, '.gitignore'), '.pipeline/\nbuild/\n.dart_tool/\ncoverage/\n')
   put('lib/main.dart')
@@ -2113,13 +2116,13 @@ function selftest() {
   g(`git worktree add -q "${proj}.worktrees/ui" -b qa-r1-2`); g('git branch qa-release-2.0') // a runner branch, and a user's own
   for (const f of ['build/ios/x', '.dart_tool/flutter_build/y', 'coverage/lcov.info', '.pipeline/probe-backup/a.dart', '.pipeline/screenshots/s.png', '.pipeline/state.json', 'lib/view.dart.bak', 'notes.txt']) put(f)
   assert.match(run(['cleanup', proj]), /cleanup: freed/) // not done: evidence stays
-  assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')) && /qa-r1-2/.test(execSync("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' })))
+  assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')) && /qa-r1-2/.test(sh("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' })))
   assert.match(run(['cleanup', proj, '--done']), /cleanup: freed .* — deleted \d+ item/)
   for (const f of ['build', '.dart_tool', 'coverage', '.pipeline/probe-backup', 'lib/view.dart.bak']) assert.ok(!fs.existsSync(path.join(proj, f)), `${f} should be gone`)
   assert.ok(fs.existsSync(path.join(proj, '.pipeline/screenshots/s.png')), 'screenshots stay: TESTCASES.md links to them as evidence')
   assert.ok(!fs.existsSync(`${proj}.worktrees`), 'worktree folder should be gone')
   for (const f of ['lib/main.dart', '.pipeline/state.json', 'notes.txt']) assert.ok(fs.existsSync(path.join(proj, f)), `${f} should stay`)
-  assert.equal(execSync("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' }).trim(), 'qa-release-2.0') // the user's branch stays
+  assert.equal(sh("git branch --list 'qa-r*'", { cwd: proj, encoding: 'utf8' }).trim(), 'qa-release-2.0') // the user's branch stays
   assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /## Cleanup[\s\S]*notes.txt — untracked and not a known leftover/)
   run(['cleanup', proj, '--devices']) // the device lock is held by /p/b (above): no device may be touched
   assert.match(fs.readFileSync(path.join(dir(), 'PROGRESS.md'), 'utf8'), /device lock is held by \/p\/b, not by this project; none deleted/)
