@@ -264,8 +264,8 @@ const ON = {
 // after every launch: wait-app returns as soon as the app is up — never a fixed pause, which waits the whole time on a fast
 // device and not long enough on a slow one (a Linux audit spent 27 min in 368 of them)
 const WAIT = (platform) => `\`${P} wait-app ${platform === 'ios' ? '<udid>' : '<serial>'} --platform ${platform} --app ${platform === 'ios' ? setup.bundleId : setup.applicationId}\` (it returns as soon as the app is up; "ready": false → probe). Never pause a fixed time (sleep N, or timeout N with tail -f on /dev/null — the guard refuses one of 5 s or more): after a launch wait-app, after a tap that should change the screen probe`
-// Android work on several emulators side by side: a setup step starts them (pipeline.mjs emulator --count: extra -read-only
-// instances of af-standard, one at a time, while one more fits in memory with 1 GB kept free and 3 CPU cores each), builds
+// Android work on several emulators side by side: a setup step starts them (pipeline.mjs emulator --count: af-standard and
+// its copies af-standard-2/-3 — same image and phone — one at a time, while one more fits in memory with 1 GB kept free and 3 CPU cores each), builds
 // the app once and installs it on each; each agent then works on its own serial. Fewer fit → fewer agents, never a failure.
 const ANDROID_MAX = 3
 const isAnd = (d) => d === AND.standard || /^emulator-\d+$/.test(String(d))

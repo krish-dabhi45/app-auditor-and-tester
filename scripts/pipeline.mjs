@@ -1388,7 +1388,7 @@ function settle(adb, serial, maxS) {
 }
 // what draws the emulator's screen: the GPU's name, or SwiftShader (software, on the CPU)
 const renderer = (adb, serial) => (run1(adb, ['-s', serial, 'shell', "dumpsys SurfaceFlinger | grep -m 1 '^GLES:'"], { timeout: 30000 }).trim().replace(/^GLES:\s*/, '') || 'unknown')
-// every running instance of an AVD (the plugin runs extra -read-only instances of af-standard side by side), first started first
+// the running emulators of an AVD, lowest serial first
 const serialsOf = (sdk, avd) => run1(sdkTool(sdk, 'adb'), ['devices'], { timeout: 15000 }).split('\n').map((l) => l.split('\t')[0].trim()).filter((x) => /^emulator-\d+$/.test(x) && avdOf(sdk, x) === avd).sort((x, y) => +x.slice(9) - +y.slice(9))
 const runningSerial = (sdk, avd) => serialsOf(sdk, avd)[0] || ''
 // A child started detached and never waited on stays a zombie once it exits: "exited" is gone or Z (POSIX); gone (Windows)
@@ -1396,12 +1396,9 @@ const exited = (pid) => (process.platform === 'win32' ? !pidAlive(pid) : /^(Z|$)
 // Starts an emulator (the one process allowed to keep running — a window, like the Simulator app) and waits for it to
 // boot (≤ 300 s). Its output goes to ~/.app-factory/emulator-<avd>.log. One that exits at once with -gpu auto (a GPU or
 // driver it cannot use) is started once more with software rendering.
-// Another instance of an AVD that is already running is started -read-only (the emulator's way of running one AVD several
-// times: its changes are not kept), and is told apart from the running ones by its new serial.
 export function bootEmulator(sdk, avd, extra = []) {
   const before = new Set(serialsOf(sdk, avd))
-  if (before.size && !extra.includes('-read-only')) extra = [...extra, '-read-only']
-  const logf = path.join(path.dirname(costsFile()), `emulator-${avd}${before.size ? `-${before.size + 1}` : ''}.log`); fs.mkdirSync(path.dirname(logf), { recursive: true })
+  const logf = path.join(path.dirname(costsFile()), `emulator-${avd}.log`); fs.mkdirSync(path.dirname(logf), { recursive: true })
   const dirOf = avdDir(avd), avdEnv = dirOf ? { ANDROID_AVD_HOME: dirOf } : {}
   const start = (env) => { const fd = fs.openSync(logf, 'w'), p = spawn(sdkTool(sdk, 'emulator'), ['-avd', avd, ...extra, '-no-snapshot-save', '-no-audio', ...emulatorFlags(env)], { detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, ...avdEnv } }); p.unref(); fs.closeSync(fd); return p }
   const tail = () => { try { return fs.readFileSync(logf, 'utf8').trim().split('\n').slice(-5).join(' | ') } catch { return '' } }
@@ -1434,22 +1431,45 @@ function emulatorCmd(a) {
   if (!['android-runner', 'emulator'].includes(kind)) throw new Error(`emulator: --for android-runner (the default) or emulator, got "${kind}"`)
   if (!Number.isInteger(count) || count < 1) throw new Error(`emulator: --count must be a whole number of 1 or more, got "${o('--count')}"`)
   const adb = sdkTool(sdk, 'adb'), diskGb = () => { const h = path.join(os.homedir(), '.android'), st = fs.statfsSync(fs.existsSync(h) ? h : os.homedir()); return Math.floor((st.bavail * st.bsize) / 1073741824) }
-  const serials = serialsOf(sdk, avd), started = [], settled = {}
-  if (!serials.length) {
-    makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', kind])
-    if (diskGb() < 6) throw new Error(`NOT ENOUGH DISK: ${diskGb()} GB free, 6 GB needed — do not start the emulator; record it with untested android`)
-    const b = bootEmulator(sdk, avd); serials.push(b.serial); started.push(b)
+  const serials = [], started = [], settled = {}, made = []
+  // a test build beside each emulator in use (android-runner): Gradle, Kotlin and the flutter tool at the plugin's caps
+  const buildMB = kind === 'android-runner' ? cost('android-runner').mb - cost('emulator').mb : 0
+  let stoppedAt = 'as many as asked for'
+  for (let k = 1; k <= count; k++) {
+    const name = instanceName(avd, k), up = runningSerial(sdk, name)
+    if (up) { serials.push(up); continue }
+    if (k === 1) {
+      makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', kind])
+      if (diskGb() < 6) throw new Error(`NOT ENOUGH DISK: ${diskGb()} GB free, 6 GB needed — do not start the emulator; record it with untested android`)
+    } else {
+      // one more only once the running ones have settled (their memory is then in use, so what is free is what one more can
+      // have), while it fits — never by stopping anything
+      for (const x of serials) settled[x] ||= settle(adb, x)
+      const why = moreEmulators({ want: count, running: serials.length, freeMB: freeMB(), needMB: needFor('emulator') + buildMB * (serials.length + 1), cores: os.availableParallelism(), diskGb: diskGb() })
+      if (why) { stoppedAt = why; break }
+      try { made.push(ensureInstanceAvd(sdk, avd, name)) } catch (e) { stoppedAt = e.message; break }
+    }
+    const b = bootEmulator(sdk, name); serials.push(b.serial); started.push(b)
   }
-  // more instances, one at a time: each started only once the running ones have settled (their memory is then in use, so
-  // what is free is what one more can have), while one more still fits — never by stopping anything
-  let stoppedAt = null
-  for (;;) {
-    for (const x of serials) settled[x] ||= settle(adb, x)
-    const why = moreEmulators({ want: count, running: serials.length, freeMB: freeMB(), needMB: needFor(kind), cores: os.availableParallelism(), diskGb: diskGb() })
-    if (why) { stoppedAt = why; break }
-    const b = bootEmulator(sdk, avd); serials.push(b.serial); started.push(b)
-  }
-  return JSON.stringify({ serial: serials[0], serials, avd, started: started.length > 0, ...(started[0] ? { bootSeconds: started[0].bootSeconds } : {}), boots: started, settle: settled[serials[0]], settled, renderer: renderer(adb, serials[0]), ...(count > 1 ? { count: `${serials.length} of ${count}: ${stoppedAt}` } : {}) })
+  for (const x of serials) settled[x] ||= settle(adb, x)
+  // emulators already running from an earlier step are used for test runs only as far as a build fits beside each
+  if (buildMB && serials.length > 1) { const fitB = Math.max(1, Math.floor((freeMB() - RESERVE_MB) / buildMB)); if (fitB < serials.length) { stoppedAt = `memory: ${freeMB()} MB available, a test build beside each takes ${buildMB} MB (1 GB kept free) — ${fitB} used for test runs`; serials.splice(fitB) } }
+  return JSON.stringify({ serial: serials[0], serials, avd, started: started.length > 0, ...(made.length ? { made } : {}), ...(started[0] ? { bootSeconds: started[0].bootSeconds } : {}), boots: started, settle: settled[serials[0]], settled, renderer: renderer(adb, serials[0]), ...(count > 1 ? { count: `${serials.length} of ${count}: ${stoppedAt}` } : {}) })
+}
+// Emulators side by side are AVDs of their own — <avd>, <avd>-2, <avd>-3 — made from the same system image and device as
+// <avd>: the emulator will not run one AVD twice next to a running one ("Another emulator is still running"; -read-only
+// would need every instance read-only, so every boot would start from scratch). Remade when <avd>'s image changes.
+export const instanceName = (avd, k) => (k === 1 ? avd : `${avd}-${k}`)
+const avdConfig = (name) => { const d = avdDir(name); try { return d ? fs.readFileSync(path.join(d, `${name}.avd`, 'config.ini'), 'utf8') : '' } catch { return '' } }
+export function ensureInstanceAvd(sdk, base, name) {
+  const conf = avdConfig(base), img = avdImageOf(conf), device = (conf.match(/^hw\.device\.name\s*=\s*(.+)$/m) || [, 'medium_phone'])[1].trim()
+  if (!img) throw new Error(`${base} has no system image recorded — make it first`)
+  if (avdImageOf(avdConfig(name)) === img) return `${name}: ready`
+  const java = findTools().javaHome || process.env.JAVA_HOME, win = process.platform === 'win32'
+  // a .bat needs a shell on Windows, and there the image's ; must be quoted
+  run1(sdkTool(sdk, 'avdmanager'), ['create', 'avd', '-n', name, '-k', win ? `"${img}"` : img, '-d', device, '--force'], { input: 'no\n', stdio: ['pipe', 'pipe', 'ignore'], shell: win, timeout: 180000, env: { ...process.env, ...(java ? { JAVA_HOME: java } : {}) } })
+  if (avdImageOf(avdConfig(name)) !== img) throw new Error(`${name} could not be made from ${img} with avdmanager — the other emulators go on without it`)
+  return `${name}: made from ${img} (${device})`
 }
 // Why no more instance is started ('' = start one): enough already, or one more does not fit — its memory (with 1 GB kept
 // free, measured with the others running) or the CPU (EMU_HOST_CORES cores each) or the disk (6 GB)
@@ -1494,8 +1514,8 @@ function deviceReset(a) {
   run1(adb, ['-s', dev, 'emu', 'kill'], quick)
   for (const until = Date.now() + 60000; Date.now() < until && run1(adb, ['devices'], quick).includes(dev); ) sleepMs(1000)
   // the same memory floor as a first boot: an emulator booted into too little memory freezes the computer, not the app
-  // with other instances of it running, nothing is stopped to make room for it — memory is only checked
-  if (serialsOf(sdk, avd).length) { if (freeMB() < needFor('emulator')) throw new Error(`NOT ENOUGH MEMORY: ${freeMB()} MB available, ${needFor('emulator')} MB needed to start it again — record it with untested android and go on with the other emulators`) }
+  // with another of the plugin's emulators running (side by side), nothing is stopped to make room for it — memory is only checked
+  if (run1(adb, ['devices'], quick).split('\n').some((l) => /^emulator-\d+\s+device/.test(l) && avdOf(sdk, l.split('\t')[0]).startsWith('af-'))) { if (freeMB() < needFor('emulator')) throw new Error(`NOT ENOUGH MEMORY: ${freeMB()} MB available, ${needFor('emulator')} MB needed to start it again — record it with untested android and go on with the other emulators`) }
   else makeRoom(['--sdk', sdk, '--for', 'emulator'])
   const { serial } = bootEmulator(sdk, avd, ['-wipe-data', '-no-snapshot-load'])
   const st = settle(adb, serial)
@@ -2574,6 +2594,8 @@ function selftest() {
   assert.match(moreEmulators({ ...em, cores: 4 }), /^CPU: 4 cores, 3 for each emulator/); assert.equal(moreEmulators({ ...em, cores: 6 }), '', '6 cores: a second fits')
   assert.match(moreEmulators({ ...em, cores: 6, running: 2 }), /^CPU/); assert.match(moreEmulators({ ...em, diskGb: 5 }), /^disk: 5 GB free/)
   assert.throws(() => run(['emulator', 'af-x', '--sdk', os.tmpdir(), '--count', '0']), /--count must be a whole number of 1 or more/)
+  assert.deepEqual([1, 2, 3].map((k) => instanceName('af-standard', k)), ['af-standard', 'af-standard-2', 'af-standard-3'], 'side by side: AVDs of their own, all the plugin\'s (af-…)')
+  assert.throws(() => ensureInstanceAvd(os.tmpdir(), 'af-none', 'af-none-2'), /af-none has no system image recorded/)
   assert.throws(() => run(['emulator', 'af-x', '--sdk', os.tmpdir(), '--for', 'writer']), /--for android-runner \(the default\) or emulator/)
   assert.throws(() => run(['emulator', 'Pixel_8', '--sdk', os.tmpdir()]), /only the plugin's own emulators/)
   assert.deepEqual(emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }).slice(-2), ['-gpu', 'swiftshader_indirect'])
