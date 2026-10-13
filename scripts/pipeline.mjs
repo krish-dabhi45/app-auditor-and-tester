@@ -185,10 +185,13 @@ const lockInfo = (f) => { try { const t = fs.readFileSync(f, 'utf8'); try { retu
 function takeLock(f, info, sameSession = false) {
   fs.mkdirSync(path.dirname(f), { recursive: true })
   const guard = `${f}.takeover`
-  for (let i = 0; i < 200; i++) {
+  // up to 10 s, not a count of tries: on Windows a removed lock stays "delete pending" while another claimer has it open,
+  // so creating and reading it both fail for a moment — tries without a pause ran out within milliseconds and left no one
+  // holding it (seen once in 25 three-way races on windows-latest)
+  for (const until = Date.now() + 10000; Date.now() < until; ) {
     try { fs.writeFileSync(f, JSON.stringify(info), { flag: 'wx' }); return null } catch { /* held */ }
     const raw = (() => { try { return fs.readFileSync(f, 'utf8') } catch { return null } })()
-    if (raw === null) continue // released meanwhile
+    if (raw === null) { sleepMs(10); continue } // released meanwhile, or (Windows) still being removed
     const h = lockInfo(f) || {}
     const exited = h.pid && pidAlive(h.pid) === false, mine = sameSession && h.pid && h.pid === info.pid
     if (!exited && !mine) return h
@@ -2198,13 +2201,14 @@ function selftest() {
   assert.deepEqual(devicePids(rows, 'SIM-1', true, new Set([15])), [11, 12, 13])
   // two claimers racing for a lock whose holder exited: exactly one gets it
   const raceHome = fs.mkdtempSync(path.join(os.tmpdir(), 'race-'))
-  let twice = 0
+  const wrong = []
   for (let k = 0; k < 25; k++) {
     fs.writeFileSync(path.join(raceHome, 'devices.lock'), JSON.stringify({ project: '/p/dead', since: 't', pid: deadPid }))
     const out = sh(`for p in a b c; do APP_FACTORY_HOME="${raceHome}" APP_FACTORY_HOLDER=${process.pid} node "${process.argv[1]}" devices claim /p/$p 2>&1 & done; wait`, { encoding: 'utf8' })
-    if ((out.match(/devices claimed for/g) || []).length !== 1) twice++
+    const won = (out.match(/devices claimed for/g) || []).length
+    if (won !== 1) wrong.push(won)
   }
-  assert.equal(twice, 0, 'a dead lock was taken by more than one claimer')
+  assert.deepEqual(wrong, [], 'each race for a dead lock has exactly one winner — listed: the winners of each race that did not')
 
   // compare: a fixer's change broke what passed before; another finding's failing proof is not a regression
   const mk = (rs) => rs.map(([n, l, st], i) => [JSON.stringify({ type: 'testStart', test: { id: i + 1, name: n, suiteID: 0, line: l, url: 'file:///p/test/app_auditor_and_tester/a_test.dart' } }), JSON.stringify({ type: 'testDone', testID: i + 1, result: st, skipped: false, hidden: false })].join('\n')).join('\n')
