@@ -34,6 +34,9 @@ const NAME = new Map([...Object.entries(UNIX).flatMap(([r, ns]) => ns.map((n) =>
 // words that run the next word as a command; each may be followed by its options (-n 10, -s KILL, -i, a number)
 const WRAPPERS = new Set(['env', 'nohup', 'exec', 'xargs', 'time', 'nice', 'command', 'builtin', 'timeout', 'stdbuf', 'setsid', 'caffeinate', 'unbuffer', 'watch', 'nocorrect', 'noglob'])
 const KEYWORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{'])
+// not a crash, a waste: a fixed pause waits the whole time on a fast device and not long enough on a slow one — a Linux
+// audit spent 27 min in 368 of them (`timeout 22 tail -f /dev/null` stood in for sleep)
+const PAUSE = 'a fixed pause of 5 s or more (sleep, tail -f /dev/null)'
 const TEXT_RULES = [ // on the command with quoted text and heredoc bodies blanked
   ['changing the init level', /(?:^|[;&|(){}\n])\s*(?:\S*\/)?init\s+[0-6sS](?=\s|$|[;&|)])/],
   ['kernel settings (sysctl -w)', /(?:^|[;&|(){}\n])\s*(?:\S*\/)?sysctl\s+(?:[^;&|\n]*\s)?(?:-w|--write|\S+=)/],
@@ -42,6 +45,7 @@ const TEXT_RULES = [ // on the command with quoted text and heredoc bodies blank
   ['writing to a raw device (dd of=/dev/…)', /\bdd\s[^;&|\n]*\bof=\/dev\//],
   ['every simulator at once (simctl … all) — only the plugin\'s own app-factory-* ones may be touched', /\bsimctl\s+(?:shutdown|erase|delete)\s+(?:all|unavailable)\b/],
   ['formatting a disk', /(?:^|[;&|(){}\n])\s*(?:\S*\/)?mkfs\.\w+/],
+  [PAUSE, /(?:^|[;&|(){}\n]|\b(?:do|then|else)\s)\s*(?:\S*\/)?sleep\s+(?:(?:[5-9]|\d{2,})(?:\.\d+)?s?|\d+(?:\.\d+)?[mhd])(?=\s|$|[;&|)])|\btail\s+-f\s+\/dev\/null\b/],
 ]
 const RAW_RULES = [ // on the command as typed — these hide in quotes or punctuation
   ['deleting the whole disk or home folder', /\brm\s+(?:-\S+\s+)+(?:"?\$\{?HOME\}?"?|~|\/)(?:\/\*?)?["']?(?=\s|$|[;&|])/],
@@ -107,6 +111,8 @@ export function decide(input) {
   if (!input || !['Bash', 'PowerShell'].includes(input.tool_name)) return ''
   const broke = check(input.tool_input && input.tool_input.command)
   if (!broke) return ''
+  if (broke === PAUSE) return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+    permissionDecisionReason: `app-auditor-and-tester guard: blocked — ${PAUSE}. Wait for what you need instead: after launching the app \`node "<plugin>/scripts/pipeline.mjs" wait-app <udid|serial> --platform ios|android --app <id>\` (returns as soon as it is up); after a tap that should change the screen \`pipeline.mjs probe\`; a device test run with \`pipeline.mjs stale <log>\`. A pause under 5 s (sleep 2) is allowed.` } })
   return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
     permissionDecisionReason: `app-auditor-and-tester guard: blocked — ${broke}. This can crash, hang or power off the computer, or hit processes and devices that are not this run's. Free memory only with \`node "<plugin>/scripts/pipeline.mjs" make-room\`; a stuck test or device only with \`pipeline.mjs app-restart\` / \`pipeline.mjs device-reset\`. If that word was text (a finding, a commit message), put the text in quotes. If the command is truly needed, record it (a finding or a log line) and leave it for the user to run.` } })
 }
@@ -127,6 +133,8 @@ function selftest() {
     'cmd.exe /c taskkill /IM java.exe /F', 'powershell -Command (Get-Process java).Kill()', 'Get-Process java | % { $_.Kill() }', 'Start-Process cmd -Verb RunAs',
     'osascript -e \'tell app "System Events" to shut down\'', 'rm -rf "$HOME"', 'rm -rf ${HOME}', 'rm -rf ~/*', 'f(){ f|f& };f', 'powershell -enc SQBFAFgAIAAoAE4AZQB3AA==',
     'git status; sudo -u root ls', "echo \"$(pkill java)\"", 'cat <<EOF\n$(pkill java)\nEOF',
+    // fixed pauses (seen in a Linux audit): wait-app / probe instead
+    'sleep 20', 'timeout 22 tail -f /dev/null', 'adb shell input tap 1 2; sleep 5', 'sleep 1m', 'for i in 1 2; do adb devices; sleep 10; done', "bash -c 'sleep 30'", 'tail -f /dev/null',
   ]
   const allow = [
     '"/sdk/platform-tools/adb" -s emulator-5554 emu kill', 'adb kill-server', 'xcrun simctl shutdown 1A2B-3C4D', 'xcrun simctl erase 1A2B',
@@ -140,12 +148,13 @@ function selftest() {
     "node pipeline.mjs finding add N2 major --kind layout --os both --impact 'tap `Stop`; `kill` switch does nothing' 'x'",
     'command -v pkill', 'GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx2000m" "/f/flutter" build apk --debug', 'yes | "/sdk/cmdline-tools/latest/bin/sdkmanager" --licenses',
     'export PATH="$(ruby -e \'puts Gem.user_dir\')/bin:$PATH" && pod install', 'set -o pipefail; "/f/flutter" test x -d emulator-5554 2>&1 | tee "/tmp/a.log"',
-    'git worktree remove --force "/p/app.worktrees/r1"', 'git branch -D qa-r1-1', 'echo no | "/sdk/avdmanager" create avd -n "af-standard" -k "system-images;android-35"',
+    'git worktree remove --force "/p/app.worktrees/r1"', 'git branch -D qa-r1-1', 'sleep 2', 'sleep 0.5', 'sleep 4.9', 'git commit -m "wait: sleep 30 no more"', 'tail -f app.log | grep -m1 ready', 'node pipeline.mjs wait-app emulator-5554 --platform android --app com.x', 'echo no | "/sdk/avdmanager" create avd -n "af-standard" -k "system-images;android-35"',
   ]
   for (const c of deny) assert.ok(check(c), `should block: ${c}`)
   for (const c of allow) assert.equal(check(c), null, `should allow: ${c}`)
   const d = JSON.parse(decide({ tool_name: 'Bash', tool_input: { command: 'pkill java' } })).hookSpecificOutput
   assert.equal(d.permissionDecision, 'deny'); assert.match(d.permissionDecisionReason, /make-room/)
+  assert.match(JSON.parse(decide({ tool_name: 'Bash', tool_input: { command: 'timeout 22 tail -f /dev/null' } })).hookSpecificOutput.permissionDecisionReason, /fixed pause[^]*wait-app[^]*probe/, 'a pause is told what to wait with, not about crashes')
   assert.equal(decide({ tool_name: 'Read', tool_input: { file_path: '/etc/sudoers' } }), '', 'only shell tools')
   assert.ok(decide({ tool_name: 'PowerShell', tool_input: { command: 'Stop-Computer' } }), 'Windows PowerShell tool too')
   return `selftest ok — ${deny.length} blocked, ${allow.length} allowed`

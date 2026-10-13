@@ -116,8 +116,12 @@ report.scenario = { coldStartMs: starts, medianColdStartMs: median(starts), fail
 report.anrs = { total: anrLines.length, byProcess, whileTheAppWasUsed: Object.values(inScenario).reduce((t, n) => t + n, 0), whileTheAppWasUsedByProcess: inScenario, reasons: adb('logcat', '-d', '-s', 'ActivityManager:E').split('\n').filter((l) => /ANR in |Reason: /.test(l)).slice(-8).map((l) => l.trim()) }
 console.log(JSON.stringify({ scenario: report.scenario, anrs: report.anrs }))
 
-// 4. after: real dialogs, answered by probe
+// 4. after: real dialogs, answered by probe — and wait-app instead of a fixed pause after a cold start
 if (config === 'after') {
+  adb('shell', 'am', 'force-stop', pkg); adb('shell', 'monkey', '-p', pkg, '1')
+  const w = JSON.parse(pipe('wait-app', serial, '--platform', 'android', '--app', pkg, '--sdk', sdk))
+  check('wait-app: after a cold start it returns as soon as the app has the screen, with how long that took', w.ready === true && w.seconds > 0 && w.seconds < 60, w)
+  report.waitAppSeconds = w.seconds
   const probe = (app) => JSON.parse(pipe('probe', serial, '--platform', 'android', '--app', app, '--sdk', sdk))
   // what Android did meanwhile — its ANR events and the focused window — so a dialog that never shows says why
   const trace = []
