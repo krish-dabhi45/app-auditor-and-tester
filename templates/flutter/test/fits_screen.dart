@@ -27,7 +27,8 @@ const landscapeCases = [
   ScreenCase('iPhone SE landscape 667x375', Size(667, 375), 0, 0),
   ScreenCase('Android landscape 914x411', Size(914, 411), 24, 0, android: true),
 ];
-// Only when the app declares tablets (responsive skill R0): medium width (600–839) and expanded width (≥ 840).
+// Only when the run tests tablet/iPad sizes — asked for at the start of the audit, never guessed from the project
+// (responsive skill R0): medium width (600–839) and expanded width (≥ 840).
 const tabletCases = [
   ScreenCase('iPad mini 744x1133', Size(744, 1133), 24, 20),
   ScreenCase('Android tablet 800x1280', Size(800, 1280), 24, 48, android: true),

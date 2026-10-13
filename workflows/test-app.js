@@ -1,7 +1,7 @@
 export const meta = {
   name: 'test-app',
   description: 'Two stages. Audit (default, no input): the app\'s tree from the code → explorers on the iPhone sizes ∥ size-matrix + flow tests → every flow test on 3 iPhones + Android, real-user journeys (permissions, dark mode, offline, interruptions), test-quality probes → .pipeline/AUDIT_REPORT.md, nothing in the app changed. Fix ({"stage":"fix"}, after the user says continue): fixes in disjoint file lanes, affected-only re-runs on iOS then Android, the visual-consistency check, final checks; the report then shows each fix',
-  whenToUse: 'Audit or fix an existing Flutter app (iOS + Android) in the current project folder. First run it with NO arguments: the audit — it maps the app into a tree, tests every screen on every phone size, text size, device and real-user scenario, and writes .pipeline/AUDIT_REPORT.md for the user to give to their head; it changes nothing in the app and ends by returning nextStep. Show the user the report path and the summary it returns, then wait. Only when the user says to continue (continue / fix it / go ahead), run this workflow again in the same chat with {"stage":"fix"}: it fixes every problem found on the branch app-auditor-and-tester, re-tests, checks every fixed screen still looks as at the audit, and updates the same report with each fix. If the last run here was STOPPED part-way (/app-auditor-and-tester:stop) rather than finished, "continue" or "resume" means resuming that run as the stop skill says — not the fix stage. Nothing has to be prepared: uncommitted changes are set aside with git stash (the report says how to restore them), a missing build is built, stale lock files are removed, and a missing or busy device is gone on without — the run never waits or asks for these. The fix stage refuses only if the code changed since the audit. Optional: "maxTestRounds":3, "tablets":true (test the iPad/tablet sizes too — off by default, even if the project declares tablet support; turn it on only when the app is actually developed for tablet/iPad), "note":"<anything the run should know>".',
+  whenToUse: 'Audit or fix an existing Flutter app (iOS + Android) in the current project folder. First run it with NO arguments: the audit — it maps the app into a tree, tests every screen on every phone size, text size, device and real-user scenario, and writes .pipeline/AUDIT_REPORT.md for the user to give to their head; it changes nothing in the app and ends by returning nextStep. Show the user the report path and the summary it returns, then wait. Only when the user says to continue (continue / fix it / go ahead), run this workflow again in the same chat with {"stage":"fix"}: it fixes every problem found on the branch app-auditor-and-tester, re-tests, checks every fixed screen still looks as at the audit, and updates the same report with each fix. If the last run here was STOPPED part-way (/app-auditor-and-tester:stop) rather than finished, "continue" or "resume" means resuming that run as the stop skill says — not the fix stage. Nothing has to be prepared: uncommitted changes are set aside with git stash (the report says how to restore them), a missing build is built, stale lock files are removed, and a missing or busy device is gone on without — the run never waits or asks for these. The fix stage refuses only if the code changed since the audit. Optional: "maxTestRounds":3, "tablets":true (test the iPad/tablet sizes too — off by default, even if the project declares tablet support; only for an app actually developed for tablet/iPad; the fix stage keeps the audit\'s choice), "note":"<anything the run should know>". Typed text works too: leading words fix / audit / tablets, then a JSON object, then the note — e.g. `tablets focus on checkout`.',
   phases: [
     { title: 'Setup', detail: 'audit: run lock, branch app-auditor-and-tester with a baseline commit, the app builds, its own tests recorded, devices; fix: the code is exactly what the audit tested' },
     { title: 'Map', detail: 'the tree from the code: every screen, tab, dialog, sheet, drawer; branches and the files each uses' },
@@ -24,14 +24,14 @@ const withStatus = (schema) => ({ ...schema, required: [...schema.required, 'blo
 const BRANCHES = { type: 'array', items: obj(['name', 'nodes'], { name: str, nodes: strs }) }
 const SETUP = obj(['ready', 'reason', 'projectDir', 'iosHost', 'iosProject', 'hostOs', 'bundleId', 'applicationId', 'baseline', 'baselineCommit', 'android', 'androidSdk'], {
   baselineCommit: str, iosApp: str, ready: bool, reason: str, projectDir: str, iosHost: bool, iosProject: bool, androidSdk: bool, hostOs: str, bundleId: str, applicationId: str, iosExecutable: str,
-  baseline: str, android: bool, landscape: bool,
+  baseline: str, android: bool, landscape: bool, tablets: bool,
   // what setup could not do — the run goes on without it (never stops, waits or asks for these)
   iosBuilt: bool, androidBuilt: bool, iosBuildIssue: str, androidBuildIssue: str, devicesClaimed: bool, stashed: str,
   // the fix stage only: what the audit recorded
   iosBase: str, androidBase: str, baselineDevices: strs, branches: BRANCHES, blocked: strs,
 })
 const MAP = obj(['nodes', 'branches', 'blocked'], { nodes: int, branches: BRANCHES, blocked: strs })
-const DEVICES = obj(['ios', 'android', 'freeMemoryMB', 'iosSlots', 'iosEachMB', 'writerSlots'], { ios: obj(['standard', 'small', 'large'], { standard: str, small: str, large: str }), android: obj(['standard'], { standard: str }), androidSkip: str, freeMemoryMB: int, iosSlots: int, iosEachMB: int, writerSlots: int })
+const DEVICES = obj(['ios', 'android', 'freeMemoryMB', 'reserveMB', 'iosSlots', 'iosEachMB', 'iosBasis', 'besideMB', 'writerSlots'], { ios: obj(['standard', 'small', 'large'], { standard: str, small: str, large: str }), android: obj(['standard'], { standard: str }), androidSkip: str, freeMemoryMB: int, reserveMB: int, iosSlots: int, iosEachMB: int, iosBasis: str, besideMB: int, writerSlots: int })
 const EXPLORE = obj(['seen', 'missed', 'added', 'filed'], { seen: int, missed: strs, added: strs, filed: strs })
 const WRITE = withStatus(obj(['responsiveTests', 'deviceOnly', 'flowTest', 'filed'], { responsiveTests: int, deviceOnly: strs, flowTest: str, filed: strs }))
 const GATE = obj(['ok', 'summary'], { ok: bool, summary: str })
@@ -47,10 +47,20 @@ const SUSPECTS = withStatus(obj(['suspects', 'proven', 'dismissed'], { suspects:
 const CONSIST = obj(['compared', 'regressions', 'table'], { compared: int, regressions: strs, table: str })
 const FINAL = withStatus(obj(['verdict', 'passing', 'fixed', 'consistency'], { verdict: { type: 'string', enum: ['pass', 'fail'] }, passing: strs, fixed: strs, consistency: str }))
 
-// args may arrive as an object, a JSON string, or text typed after the command (a stage word, or a note for the run).
-const ARGS = typeof args === 'string'
-  ? (() => { try { return JSON.parse(args) } catch { const t = args.trim(); return ['audit', 'fix'].includes(t) ? { stage: t } : t ? { note: t } : {} } })()
-  : (args || {})
+// What the user typed after the command: leading words — `fix` or `audit` (the stage), `tablets` (test tablet/iPad sizes
+// too) — then a JSON object anywhere ({"stage":"fix","tablets":true,"maxTestRounds":2,"note":"…"}), and the rest is a note
+// for every agent. `fix tablets focus on checkout` = {stage: fix, tablets: true, note: "focus on checkout"}. A word in the
+// note never changes the run: "this app supports iPad" stays a note — tablets are on only when asked for this way.
+const parseArgs = (raw) => {
+  if (typeof raw !== 'string') return raw || {}
+  let t = raw.trim(), out = {}
+  const j = t.indexOf('{'), k = t.lastIndexOf('}')
+  if (j >= 0 && k > j) { try { out = JSON.parse(t.slice(j, k + 1)); t = `${t.slice(0, j)} ${t.slice(k + 1)}`.trim() } catch { out = {} } }
+  for (let m; (m = t.match(/^(audit|fix|tablets)(?![\w-])[\s,]*/i)); t = t.slice(m[0].length)) { const w = m[1].toLowerCase(); if (w === 'tablets') out.tablets ??= true; else out.stage ??= w }
+  if (t) out.note = out.note ? `${out.note} ${t}` : t
+  return out
+}
+const ARGS = parseArgs(args)
 const STAGE = ARGS.stage || 'audit'
 if (!['audit', 'fix'].includes(STAGE)) throw new Error(`unknown stage "${STAGE}" — audit (the default) or fix`)
 const AUDIT = STAGE === 'audit'
@@ -61,8 +71,9 @@ const ANDROID_SDK = ARGS.androidSdk || '/Users/mach/Library/Android/sdk'
 const JAVA_HOME = ARGS.javaHome || '/opt/homebrew/opt/openjdk@17'
 const ANDROID_IMAGE = ARGS.androidImage || 'system-images;android-35;google_apis_playstore;arm64-v8a'
 const MAX_TEST_ROUNDS = ARGS.maxTestRounds || 3
-// iPad/tablet is never tested unless this app's own team says it is: no TARGETED_DEVICE_FAMILY or manifest guess.
-const TABLETS = ARGS.tablets === true
+// iPad/tablet sizes are tested only when asked for at the start of the audit — never guessed from the project
+// (TARGETED_DEVICE_FAMILY, the Android manifest). The fix stage keeps what its audit decided (TABLETS, after setup).
+const TABLETS_ASKED = ARGS.tablets === true || ARGS.tablets === 'true'
 const PIPE = `${ROOT}/scripts/pipeline.mjs`
 const QA = `${ROOT}/skills/app-test/SKILL.md`
 const RESP = `${ROOT}/skills/responsive/SKILL.md`
@@ -80,6 +91,7 @@ const SEVERITY = 'Severity and what counts as a defect: app-test skill E6 — ev
 const FILE = (p) => `Every finding: \`${p} finding add <Nn or -> <critical|major|minor> --kind <layout|text|keyboard|tap-target|crash|navigation|data|backend|platform|permission|appearance|offline|hang|test|other> --os <ios|android|both> --impact "<what the user sees or cannot do, in plain words — no widget or code names; required for critical and major>" [--test "<the test that found it>"] "<details: steps or test, device, expected, observed, Evidence: …>"\` (app-test skill section 4). The --impact line goes into the report a non-developer reads. --os is where it happens: the platform of the device it was seen on, or both for what a widget test (shared Dart code) found or what you saw on both. --kind backend: a server or API call that fails, hangs or whose error the app shows badly (offline: no connection at all; data: data kept or lost). A finding is a problem IN THE APP only: something this computer or the run could not do (no Xcode, no Android SDK, too little memory or disk, an emulator that will not boot, a device not found) is never a finding — record it with \`${p} untested <ios|android|both> "<what could not be tested, and why>"\`, and a platform the app has no project for is not tested and not mentioned at all.`
 // a device test run: the log (-r expanded, a line per test, which \`stale\` reads) and the JSON report \`results\` records
 const flow = (files, dev, name, platform) => `\`set -o pipefail; ${FT} ${files} -d ${dev} -x ${platform === 'ios' ? 'android' : 'ios'} -r expanded --file-reporter json:"<your scratchpad>/flow-${String(dev).replace(/[^\w-]/g, '_')}.json" --no-pub${name ? ` --name '${name}'` : ''} 2>&1 | tee "<your scratchpad>/flow-${String(dev).replace(/[^\w-]/g, '_')}.log"\``
+let SCOPE = '' // the screen sizes this run tests, known once setup has run
 const where = (dir, p) => `Project directory: ${dir} — an existing Flutter app with no PRD or contract: the app is the spec (app-test skill E1); its tree is .pipeline/TREE.md. Run every command there. The .pipeline/ state is written ONLY through \`${p} <command>\`; never edit .pipeline/ files by hand.${ARGS.note ? ` The user's note for this run: ${JSON.stringify(String(ARGS.note))} — follow it wherever it does not break the rules below.` : ''}
 ${AUDIT ? 'This is the AUDIT stage: find, prove and record every problem — change NOTHING in the app (lib/, ios/, android/, pubspec.yaml). Only this plugin\'s test files may be written. The user decides after reading the report whether the fix stage runs.' : 'This is the FIX stage: the audit\'s findings are in .pipeline/ and the user asked for them to be fixed.'}
 Rules: "${QA}" section 0 (E1–E11) applies to you in full; layout rules are R0–R13 in "${RESP}". Never edit or delete the app's own tests, never add a package, never change the app's ids, versions, signing, orientations or device families (E11). This plugin's tests live only in test/app_auditor_and_tester/ and integration_test/app_auditor_and_tester/.
@@ -94,7 +106,7 @@ Batch independent actions: reads, lookups and file writes that do not depend on 
 Keep simple things simple: the shortest way that fully works — no extra steps, files, tools or retries.
 Everything must be visible to the user: run every command in the foreground and wait for it. Never start a background, detached or headless process (no \`&\`, \`nohup\`, \`disown\`, background shell, \`claude -p\`) except the Android emulator window, and leave nothing of yours running. Whenever the app runs in a simulator, its Simulator window is open.
 Never touch the computer itself: no sudo, no kill/pkill/killall/taskkill, no reboot or shutdown, no systemctl/launchctl/service, no swap, sysctl or /proc changes (the plugin's guard refuses them). Memory is freed only with \`${p} make-room\`; a stuck test or device only with \`${p} app-restart\` / \`${p} device-reset\`. A flutter command that builds for Android (build apk, test -d <emulator>) always starts with GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx2000m -Dkotlin.daemon.jvm.options=-Xmx1500m", as the commands given to you do.
-The plugin's skills and scripts are in ${ROOT} — where a skill writes \`<plugin>/scripts/…\`, run \`${ROOT}/scripts/…\`.`
+The plugin's skills and scripts are in ${ROOT} — where a skill writes \`<plugin>/scripts/…\`, run \`${ROOT}/scripts/…\`.${SCOPE}`
 let P = `node "${PIPE}"`
 let WHERE = where('.', P)
 const TESTER = 'app-auditor-and-tester:tester'
@@ -119,7 +131,7 @@ phase('Setup')
 const setup = await agent(AUDIT
   ? `${WHERE}
 Set up the AUDIT, in order; stop at the first step that fails and return ready=false with the reason (exactly what failed, and what the user must do).
-1. \`${P} claim\`. It fails → another run holds this project: return ready=false with its message. Then \`${P} init\` — it decides on its own whether a previous unfinished attempt here is still usable (continues it, nothing of yours touched) or stale (clears its debris and starts clean); log exactly what it returns with \`${P} log setup "<its message>"\`, then \`${P} timing start audit\`.
+1. \`${P} claim\`. It fails → another run holds this project: return ready=false with its message. Then \`${P} init --tablets ${TABLETS_ASKED}\` — it decides on its own whether a previous unfinished attempt here is still usable (continues it, nothing of yours touched) or stale (clears its debris and starts clean); log exactly what it returns with \`${P} log setup "<its message>"\`, then \`${P} timing start audit\`.
 2. This must be a Flutter app: pubspec.yaml exists and has \`sdk: flutter\` under dependencies. Not one → \`${P} release\`, return ready=false "not a Flutter app".
 3. Git — never commit or discard the user's own work: if \`git rev-parse --is-inside-work-tree\` fails, \`git init -q\` (the app's files then become the baseline). If you ran git init, also make sure .gitignore has build/, .dart_tool/, .flutter-plugins-dependencies, ios/Pods/, android/.gradle/ (append the missing ones). Uncommitted changes are ${STASH('audit')} If \`git rev-parse HEAD\` fails (a repository with no commit yet), there is nothing to set aside: its files become the baseline commit in step 4. Then \`git switch -c app-auditor-and-tester\` (or \`git switch app-auditor-and-tester\` if that branch exists — a previous run's work continues).
 4. Make sure .gitignore contains .pipeline/ (append it if missing). Copy "${ROOT}/templates/flutter/test/fits_screen.dart" to test/app_auditor_and_tester/fits_screen.dart (exactly; never edit it). If pubspec.yaml's dev_dependencies lack flutter_test or integration_test, add each as an SDK package (\`flutter_test: {sdk: flutter}\`, \`integration_test: {sdk: flutter}\`) — the only pubspec change allowed. Then \`"${FLUTTER}" pub get\` and \`${GIT_COMMIT} "app-auditor-and-tester: baseline"\`; baselineCommit = \`git rev-parse HEAD\` right after it; record it with \`${P} baseline <baselineCommit>\` (the next start compares the app's code with it to decide whether a stopped run can continue).
@@ -146,6 +158,12 @@ if (!setup || !setup.ready) {
 }
 const ABS = setup.projectDir.trim()
 P = `PIPELINE_DIR="${ABS}/.pipeline" node "${PIPE}"`
+// tablet/iPad sizes: the audit takes what was asked for at the start; the fix stage, what its audit recorded
+const TABLETS = AUDIT ? TABLETS_ASKED : setup.tablets === true
+log(`tablet/iPad sizes: ${TABLETS ? 'tested' : 'not tested'} — ${AUDIT ? (TABLETS ? 'asked for at the start' : 'not asked for at the start (start the audit with: tablets)') : 'as the audit decided'}`)
+if (!AUDIT && 'tablets' in ARGS && TABLETS_ASKED !== TABLETS) log(`tablets in the fix stage's command is not used: the fix stage keeps the audit's choice (${TABLETS ? 'tablet sizes tested' : 'phones only'})`)
+if (!TABLETS && /\b(i ?pads?|tablets?)\b/i.test(ARGS.note || '')) log('your note mentions iPad or tablet, but tablet sizes are tested only when the audit is started with the word tablets (or {"tablets":true}) — this run is phones only')
+SCOPE = `\nScreen sizes in this run: phoneCases${setup.landscape ? ' + landscapeCases' : ''}${TABLETS ? ' + tabletCases (tablet/iPad sizes were asked for at the start)' : ' only — no tablet/iPad sizes: they are tested only when asked for at the start, so no size test uses tabletCases, and a missing or broken tablet layout is never a finding or a proposal (R11)'}.`
 WHERE = where(ABS, P)
 // Each platform: is it part of this app (a project folder), can this computer build it (a toolchain), did it build. Only
 // "part of the app, buildable, does not build" is a problem in the app; the rest is "not applicable" or "not tested here".
@@ -184,8 +202,8 @@ Get this run's test devices from the SHARED set every project on this computer u
 A device of the set that cannot be found or created (its device type or runtime is not installed, or the create command fails): return "" for it and go on — never wait for it and never ask; the run tests on the devices that exist.
 ${IOS_BUILT ? 'iOS (the installed iOS runtime): standard "app-factory-iphone-17" (iPhone 17), small "app-factory-iphone-se" (device type iPhone SE (3rd generation): 375×667 points — the smallest), large "app-factory-iphone-17-pro-max" (iPhone 17 Pro Max: 440×956 — the largest): `xcrun simctl list devices`, and `xcrun simctl create "<name>" "<device type>" <runtime id from xcrun simctl list runtimes>` for a missing one.' : 'iOS: none — iOS is not tested in this run: return "" for standard, small and large.'}
 ${ANDROID_BUILT ? `Android: run \`export JAVA_HOME="${JAVA_HOME}"\` first (avdmanager needs it), then \`echo no | ${AVDMANAGER} create avd -n "af-standard" -k "${ANDROID_IMAGE}" -d medium_phone\` if "af-standard" does not exist. Its error says "${ANDROID_IMAGE}" (or "Package path is not valid", or lists available packages without it) → the system image is not installed yet, not missing forever: install it yourself, immediately, never asking — \`${SDKMANAGER} --install "${ANDROID_IMAGE}"\` (downloads it into the existing SDK; \`yes\` answers every license prompt so it never waits for one) — then run the \`avdmanager create\` line again, once. Still fails (the download itself failed, or avdmanager still refuses) → return "" and log why with \`${P} log setup "Android emulator: <the failing command's last lines>"\`. Then check that this computer can run an emulator at all: \`"${ANDROID_SDK}/emulator/emulator" -accel-check\` — exit 0 means it can (macOS: "Hypervisor.Framework"; Linux: KVM usable). Any other exit (Linux without KVM prints "KVM requires a CPU that supports vmx or svm", or a /dev/kvm permission error) → return "" for Android and androidSkip = its message line — never try to boot it. Do not boot it now.` : 'Android: not tested in this run — return "".'}
-Then measure what this computer can run at once: \`${P} make-room --root "${ABS}"\` (shuts down the plugin's own booted devices and stops this run's own Gradle daemons from the setup build), then \`${P} capacity ios-sim --max <how many iPhone udids you return that are not "">\` → iosSlots = its "count", iosEachMB = its "eachMB", freeMemoryMB = its "availableMB"; and \`${P} capacity writer\` → writerSlots = its "count". The script decides these (available memory − 1 GB always kept free, ÷ what one costs) — never your own estimate.
-Return the iOS udids (standard, small, large; "" for one that could not be made), the Android emulator name, freeMemoryMB, iosSlots, iosEachMB and writerSlots.`,
+Then measure what this computer can run at once: \`${P} make-room --root "${ABS}"\` (shuts down the plugin's own booted devices and stops this run's own Gradle daemons from the setup build), then \`${P} capacity ios-runner --max <how many iPhone udids you return that are not "">${AUDIT ? ' --beside writer' : ''}\`${AUDIT ? ' (the iPhones are sized for their flow tests, with the test-quality probes running beside them)' : ''} → iosSlots = its "count", iosEachMB = its "eachMB", iosBasis = its "basis", besideMB = its "besideMB", reserveMB = its "reserveMB", freeMemoryMB = its "availableMB"; and \`${P} capacity writer\` → writerSlots = its "count". The script decides these (available memory − the reserve always kept free − what runs beside, ÷ what one costs) — never your own estimate.
+Return the iOS udids (standard, small, large; "" for one that could not be made), the Android emulator name, freeMemoryMB, reserveMB, iosSlots, iosEachMB, iosBasis, besideMB and writerSlots.`,
   { label: 'devices', phase: 'Map', schema: DEVICES, effort: 'low' },
 )
 const [map0, dev] = await parallel([
@@ -213,11 +231,13 @@ const ANDROID_REQUIRED = ANDROID_PROJECT && ANDROID_TOOLS && !ANDROID_TOOL_FAIL
 if (ANDROID_REQUIRED && !AND.standard) log('the app has Android but no Android emulator could be set up — the Android pass cannot run, so this run will not finish as done')
 let androidRan = !ANDROID_REQUIRED // set when the Android runner has run its tests
 const SIMS_MADE = [IOS.standard, IOS.small, IOS.large].filter(Boolean)
-// how many iPhone simulators run at once: what `pipeline.mjs capacity ios-sim` measured — available memory less the 1 GB
-// always kept free, divided by one simulator and its test run (learned on this machine once a run has shut one down)
+// How many iPhone simulators run at once: what `pipeline.mjs capacity ios-runner` decided — available memory, less the
+// reserve always kept free and what runs beside them (the test-quality probes in the audit), ÷ one simulator with its flow
+// test run. The iPhones stay booted for the whole iOS phase, and the flow tests are its heaviest step (by-hand steps and
+// the consistency check need less), so this one count holds for every iOS step.
 const mem = dev ? dev.freeMemoryMB : 0
 const N = Math.min(SIMS_MADE.length, dev && Number.isInteger(dev.iosSlots) ? dev.iosSlots : 0)
-if (SIMS_MADE.length && !N) SKIPPED.push(`iOS: not tested — this computer did not have the memory for one iPhone simulator and its test run (${mem} MB available, ${(dev.iosEachMB || 0) + 1024} MB needed: ${dev.iosEachMB || 0} MB for the simulator and its test run + 1024 MB always kept free); close other apps and run the audit again — a limit of this computer, not a problem in the app`)
+if (SIMS_MADE.length && !N) SKIPPED.push(`iOS: not tested — this computer did not have the memory for one iPhone simulator and its test run: ${mem} MB available, ${dev.iosEachMB + dev.besideMB + dev.reserveMB} MB needed (${dev.iosBasis}${dev.besideMB ? ` + ${dev.besideMB} MB for what runs beside it` : ''} + ${dev.reserveMB} MB always kept free); close other apps and run the audit again — a limit of this computer, not a problem in the app`)
 const SIMS = N ? SIMS_MADE : []
 // the reference iPhone — explore, the iOS cross-check and the final re-runs use it: the iPhone 17, else the first one made
 const REF = SIMS[0] || ''
@@ -226,15 +246,17 @@ const QA_SIMS = (!N ? [] : N >= 3 ? [IOS.standard, IOS.small, IOS.large] : N ===
 const KEY = (d) => (d === IOS.small ? 'ios-se' : d === IOS.large ? 'ios-pro-max' : d === IOS.standard ? 'ios-17' : 'android')
 const NAME = (d) => ({ 'ios-se': 'iPhone SE', 'ios-pro-max': 'iPhone 17 Pro Max', 'ios-17': 'iPhone 17', android: 'Android emulator' })[KEY(d)]
 const BY_KEY = { 'ios-17': N ? IOS.standard : '', 'ios-se': N ? IOS.small : '', 'ios-pro-max': N ? IOS.large : '', android: AND.standard }
-log(`devices — ${mem} MB available, 1024 MB kept free; iPhone simulators at once: ${N}${dev && dev.iosEachMB ? ` (${dev.iosEachMB} MB each with its test run)` : ''}: ${SIMS.slice(0, N).join(', ') || 'none'}; Android: ${AND.standard || 'none'}`)
-// at least one: a step that runs agents in parallel still runs when only one fits
+log(`devices — ${mem} MB available, ${dev ? dev.reserveMB : '?'} MB kept free; iPhone simulators at once: ${N}${dev && dev.iosBasis ? ` (each: ${dev.iosBasis})` : ''}: ${SIMS.slice(0, N).join(', ') || 'none'}; Android: ${AND.standard || 'none'}`)
+// Agents without a device (test writers, fixers) are the one exception to the reserve: at least one always runs, because
+// the run cannot do its work without its tests. When not even one fits, the run says so — in the log and in the report.
 const atLeast1 = (n) => (Number.isInteger(n) && n > 0 ? n : 1)
+const overReserve = (what, n) => { if (n !== 0) return; const x = `Memory: not even one ${what} fitted with the reserve kept free, so one ran anyway — the run cannot do its work without it; this computer was short of memory while it did`; SKIPPED.push(x); log(x) }
 // the same limits as pipeline.mjs emulatorFlags (device-reset): 2 GB, 2 cores; software rendering on Linux
 const EMU_FLAGS = `-memory 2048 -cores 2${setup.hostOs === 'linux' ? ' -gpu swiftshader' : ''}`
 const GRADLE_STOP = `\`${P} make-room --root "${ABS}" --gradle-only\` (stops this run's own Gradle and Kotlin daemons — never one another build started — not the emulator)`
 const ON = {
   ios: (udid) => `iOS simulator ${udid}: \`xcrun simctl boot ${udid}\` (ignore "already booted"), make it visible (\`open -a Simulator --args -CurrentDeviceUDID ${udid}\`).`,
-  android: (avd) => `Android emulator ${avd}. If \`${ADB} devices\` already lists an emulator whose \`emu avd name\` is ${avd}, use it as it is (booted once for the whole Android phase) and skip making room and starting it. Otherwise: make room — \`${P} make-room --root "${ABS}" --for emulator\` (it stops only the plugin's own devices and this run's own Gradle daemons, deletes nothing, and refuses unless one emulator and its test run fit with 1 GB still free; free memory no other way). It fails with NOT ENOUGH MEMORY → do not start the emulator and run no Android test: \`${P} untested android "the emulator was not started: <its message>"\` (a limit of this computer, not a problem in the app). \`${P} freedisk\` must print at least 6, else the same: \`${P} untested android "the emulator was not started: <N> GB of disk free, 6 GB needed"\`. Then start it with \`"${ANDROID_SDK}/emulator/emulator" -avd ${avd} ${EMU_FLAGS} -no-snapshot-save -no-audio &\` — the ONE command allowed to keep running, because the emulator is a window like the Simulator app — then wait until \`${ADB} -s <serial> shell getprop sys.boot_completed\` prints 1 (give up after 300 s). It does not boot: make room again, start it once more; still not → \`${P} untested android "the emulator did not boot: <its last lines>"\` and no Android test — never report one as passed without running it. Leave the emulator running when you finish: it stays booted until the Android phase ends.`,
+  android: (avd) => `Android emulator ${avd}. If \`${ADB} devices\` already lists an emulator whose \`emu avd name\` is ${avd}, use it as it is (booted once for the whole Android phase) and skip making room and starting it. Otherwise: make room — \`${P} make-room --root "${ABS}" --for android-runner\` (it stops only the plugin's own devices and this run's own Gradle daemons, deletes nothing, and refuses unless the emulator and a test run beside it — its build at the plugin's Gradle and Kotlin caps — fit with the reserve still free; free memory no other way). It fails with NOT ENOUGH MEMORY → do not start the emulator and run no Android test: \`${P} untested android "the emulator was not started: <its message>"\` (a limit of this computer, not a problem in the app). \`${P} freedisk\` must print at least 6, else the same: \`${P} untested android "the emulator was not started: <N> GB of disk free, 6 GB needed"\`. Then start it with \`"${ANDROID_SDK}/emulator/emulator" -avd ${avd} ${EMU_FLAGS} -no-snapshot-save -no-audio &\` — the ONE command allowed to keep running, because the emulator is a window like the Simulator app — then wait until \`${ADB} -s <serial> shell getprop sys.boot_completed\` prints 1 (give up after 300 s). It does not boot: make room again, start it once more; still not → \`${P} untested android "the emulator did not boot: <its last lines>"\` and no Android test — never report one as passed without running it. Leave the emulator running when you finish: it stays booted until the Android phase ends.`,
 }
 const INSTALL_ANDROID = `Fresh install (E2): \`${ADB} -s <serial> uninstall ${setup.applicationId}\` (ignore "not installed"), \`${FLG} build apk --debug\`, then ${GRADLE_STOP}, \`${ADB} -s <serial> install -r build/app/outputs/flutter-apk/app-debug.apk\`, launch with \`${ADB} -s <serial> shell monkey -p ${setup.applicationId} 1\`.`
 // By hand the app stays installed: closed and reopened between steps, reinstalled only when a fresh state is required (E2).
@@ -255,7 +277,7 @@ if (AUDIT) {
   // awaited before the writers start: a flutter build and the writers' flutter test runs never overlap in one project
   const exploreSetup = !EXPLORE_ON.length ? null : await agent(
     `${WHERE}
-Prepare exploring: build the app ONCE and install it on every explorer's device. ${SIMS.length ? `\`"${FLUTTER}" build ios --simulator --debug\`; then for each of ${EXPLORE_ON.join(', ')}: boot it (ignore "already booted"), open it (\`open -a Simulator --args -CurrentDeviceUDID <udid>\`), uninstall ${setup.bundleId} (ignore "not installed"), \`xcrun simctl install <udid> "${IOS_APP}"\`, fix the status bar for comparable screenshots (\`xcrun simctl status_bar <udid> override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3\`), and \`npx -y mobilecli agent install --device <udid>\`.` : `${ON.android(AND.standard)} \`${FLG} build apk --debug\`, then ${GRADLE_STOP}, uninstall ${setup.applicationId} (ignore "not installed"), \`${ADB} -s <serial> install -r build/app/outputs/flutter-apk/app-debug.apk\`.`} Last, with the devices up: \`${P} capacity writer --max ${map.branches.length}\` → writerSlots = its "count" (how many test writers run at once).`,
+Prepare exploring: build the app ONCE and install it on every explorer's device. ${SIMS.length ? `\`"${FLUTTER}" build ios --simulator --debug\`; then for each of ${EXPLORE_ON.join(', ')}: boot it (ignore "already booted"), open it (\`open -a Simulator --args -CurrentDeviceUDID <udid>\`), uninstall ${setup.bundleId} (ignore "not installed"), \`xcrun simctl install <udid> "${IOS_APP}"\`, fix the status bar for comparable screenshots (\`xcrun simctl status_bar <udid> override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3\`), and \`npx -y mobilecli agent install --device <udid>\`.` : `${ON.android(AND.standard)} \`${FLG} build apk --debug\`, then ${GRADLE_STOP}, uninstall ${setup.applicationId} (ignore "not installed"), \`${ADB} -s <serial> install -r build/app/outputs/flutter-apk/app-debug.apk\`.`} Then launch the app on each of those devices (the explorers find it running), and last, with the devices up and the app running: \`${P} capacity writer --max ${map.branches.length}\` → writerSlots = its "count" (how many test writers run at once).`,
     { label: 'explore setup', phase: 'Explore + write', effort: 'low', schema: obj(['writerSlots'], { writerSlots: int }) },
   )
   if (EXPLORE_ON.length && exploreSetup === null) log('explore setup returned nothing (the app was not built and installed) — exploring is skipped; nodes have no baseline, so the fix stage\'s consistency check would have nothing to compare')
@@ -265,7 +287,9 @@ You are explorer ${i + 1} of ${parts.filter((y) => y.branches.length).length}, a
     { label: `explore ${i + 1}`, phase: 'Explore + write', schema: EXPLORE },
   )))
   // one writer per branch, as many at once as fit with the explorers' devices up (1 GB kept free) — no other limit
-  const W = atLeast1(exploreSetup && exploreSetup.writerSlots !== undefined ? exploreSetup.writerSlots : dev && dev.writerSlots)
+  const wFit = exploreSetup && Number.isInteger(exploreSetup.writerSlots) ? exploreSetup.writerSlots : dev && Number.isInteger(dev.writerSlots) ? dev.writerSlots : null
+  overReserve('test writer', wFit)
+  const W = atLeast1(wFit)
   log(`test writers: ${W} at once`)
   const writer = (b) => agent(
     `${WHERE}
@@ -320,6 +344,7 @@ const fixers = async (ph, r, counts) => {
   const lanes = (p && p.lanes || []).filter((l) => l.findings && l.findings.length && l.files && l.files.length)
   if (!lanes.length) return { ...(p || counts), lanesRun: 0 }
   // the lanes share no file, so fewer at once (low memory) changes only the time, never the result
+  if (p) overReserve('fixer', p.laneSlots)
   const k = atLeast1(p && p.laneSlots), out = []
   if (k < lanes.length) log(`round ${r}: ${lanes.length} lanes, ${k} at once (what fits with 1 GB kept free)`)
   for (let i = 0; i < lanes.length; i += k) out.push(...(await parallel(lanes.slice(i, i + k).map((l) => () => fixer(ph, r, l)))).filter(Boolean))
@@ -600,7 +625,7 @@ const finalAudit = !canTest ? null : await asTester(
   `${WHERE}
 FINAL, part 3 of 3 — fix what part 2 found, re-run only what changed, decide. Read "${QA}" sections 0, 5, 6, 7 and 9 and "${RESP}" in full.
 1. ${checkSetup === null && CHECK_ON.length ? 'The consistency check did not run (its setup failed): run section 7 yourself on each baseline device before deciding — the verdict cannot pass without it. ' : ''}Regressions (the consistency check filed: ${consistency.flatMap((c) => c.regressions).join(', ') || 'none'}): fix each as section 5 says so the screen matches its baseline (R13); re-check only that node on its baseline device — ${CHECK_ON.map((d) => `${KEY(d)} = ${d}`).join(', ') || 'none'} — (screenshot + screen-diff), then \`${P} finding fixed <Xn> … --evidence "<the new region image: no region left>"\` and resolve it.
-2. Every change since each platform's last device run, on that platform only — never the whole suite: ${lastIos && REF ? `iOS: \`${P} affected ${lastIos}\` → if its "name" is not null, on ${REF} (${flow('integration_test/app_auditor_and_tester/', REF, '<name>', 'ios')}, then \`${P} results <its .json report> --on ${KEY(REF)}\`)` : 'iOS: no device run to compare with'}; ${lastAndroid && AND.standard ? `Android: \`${P} affected ${lastAndroid}\` → if its "name" is not null, on Android (${ON.android(AND.standard)} ${flow('integration_test/app_auditor_and_tester/', '<emulator serial>', '<name>', 'android')}, then \`${P} results <its .json report> --on android\`)` : 'Android: no device run to compare with'}. Fix what fails; when done, ${GRADLE_STOP} and stop the emulator.
+2. Every change since each platform's last device run, on that platform only — never the whole suite: ${!lastIos ? 'iOS: no device run to compare with' : !REF ? 'iOS: no iPhone simulator fits in memory now (section 8), so the iOS changes are not re-run on a device' : `iOS: \`${P} affected ${lastIos}\` → if its "name" is not null, on ${REF} (${flow('integration_test/app_auditor_and_tester/', REF, '<name>', 'ios')}, then \`${P} results <its .json report> --on ${KEY(REF)}\`)`}; ${lastAndroid && AND.standard ? `Android: \`${P} affected ${lastAndroid}\` → if its "name" is not null, on Android (${ON.android(AND.standard)} ${flow('integration_test/app_auditor_and_tester/', '<emulator serial>', '<name>', 'android')}, then \`${P} results <its .json report> --on android\`)` : 'Android: no device run to compare with'}. Fix what fails; when done, ${GRADLE_STOP} and stop the emulator.
 3. Statuses: \`${P} feature <Nn> passing\` / \`failing\` as section 9 says.
 ${STUCK(REF ? 'ios' : 'android', REF || '<serial>', REF ? setup.bundleId : setup.applicationId)}
 Every change follows section 5 (a test that fails before it, passes after it; R13). ${SEVERITY}

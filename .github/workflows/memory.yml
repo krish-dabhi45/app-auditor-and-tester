@@ -1,0 +1,63 @@
+# Checks the plugin's memory figures live on real Linux, Windows and macOS machines (scripts/memcheck.mjs), on Linux
+# once more inside a container with a 1 GB memory limit, and runs the plugin's own test suites on all three.
+# The last job commits every result to the branch ci-memory-results (the repository is private, so its logs are not
+# public); `source-commit` there names the commit that was checked.
+name: memory
+on:
+  push:
+    branches: [ci-memory]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: memory figures, live
+        run: node scripts/memcheck.mjs --out "memcheck-${{ matrix.os }}.json"
+      - name: memory figures, in a container limited to 1 GB
+        if: runner.os == 'Linux'
+        run: docker run --rm --memory=1g -v "$PWD:/w" -w /w node:22 node scripts/memcheck.mjs --limit-mb 1024 --out "memcheck-${{ matrix.os }}-container-1g.json"
+      - name: the plugin's own test suites (for information)
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          for t in "pipeline.mjs selftest" "simulate.mjs" "guard.mjs selftest" "firewall.mjs selftest" "configure.mjs selftest"; do
+            name=$(echo "$t" | tr ' ' '-'); node scripts/$t > "suite-${{ matrix.os }}-$name.txt" 2>&1; echo "exit $?" >> "suite-${{ matrix.os }}-$name.txt"
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.os }}
+          path: |
+            memcheck-*.json
+            suite-*.txt
+  report:
+    needs: check
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+          merge-multiple: true
+      - name: commit the results to ci-memory-results
+        run: |
+          mkdir r && cp results/* r/ 2>/dev/null; cd r
+          echo "${{ github.sha }}" > source-commit
+          echo "${{ needs.check.result }}" > check-result
+          git init -q && git add -A
+          git -c user.name=memory-check -c user.email=memory-check@localhost commit -qm "memory check of ${{ github.sha }}: ${{ needs.check.result }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-memory-results
