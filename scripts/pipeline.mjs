@@ -1336,6 +1336,9 @@ function bootEmulator(sdk, avd, extra = []) {
   for (const until = t0 + 300000; Date.now() < until && !serial; ) {
     sleepMs(2000)
     if (exited(p.pid)) {
+      // a missing system library is not a graphics problem: say which, never retry
+      const lib = (tail().match(/error while loading shared libraries: (\S+?):/) || [])[1]
+      if (lib) throw new Error(`${avd} cannot start: this computer lacks the system library ${lib} the emulator needs — install it with the system's package manager (Ubuntu/Debian: see INSTALL.md, "Android emulator won't start"); record it with untested android`)
       if (soft || emulatorFlags().at(-1) !== 'auto') throw new Error(`${avd} exited at start: ${tail()} — record it with untested android`)
       soft = true; p = start({ ...process.env, APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }); continue
     }

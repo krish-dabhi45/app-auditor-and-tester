@@ -85,6 +85,8 @@ mkdir -p ~/.gradle && echo "org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m"
 
 **Android emulator won't boot / the report says "Android — in the app, not tested":** your CPU's virtualization (Intel VT-x / AMD-V) is off in the BIOS, or (Linux) your user isn't in the `kvm` group yet (`sudo usermod -aG kvm "$USER"`, then log out and back in). The run still maps the app and runs widget tests without it.
 
+**Android emulator won't start — "cannot start: this computer lacks the system library …":** a Linux server or minimal install lacks libraries the emulator links against (seen: `libpulse.so.0`). On Ubuntu/Debian: `sudo apt install libpulse0 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 libgl1`, then run the audit again.
+
 **The emulator's graphics glitch or the desktop freezes while it runs:** the emulator uses your GPU when it can (`-gpu auto`; if it exits at start that way, the run starts it again with software rendering by itself). If your GPU driver misbehaves with it, force software rendering for your user: `export APP_FACTORY_EMULATOR_GPU=swiftshader_indirect` (in `~/.bashrc` / `~/.zshrc`) — slower, so expect more "isn't responding" dialogs, which the run answers itself.
 
 ## What the run handles by itself
