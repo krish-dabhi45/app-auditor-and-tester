@@ -335,10 +335,10 @@ function initCmd(a = []) {
     : !sameScope ? `the previous attempt tested ${prev.scope && prev.scope.tablets ? 'tablet sizes too' : 'phones only'}, this run tests ${want ? 'tablet sizes too' : 'phones only'}`
     : `the app's code changed since the previous attempt's baseline ${prev.baseline.slice(0, 7)}: ${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ` and ${changed.length - 5} more` : ''}`
   let removed = 0
-  const fwd = (x) => x.replace(/\\/g, '/'), real = fwd(fs.realpathSync(root))
+  const wt = `${canon(`${root}.worktrees`)}/`
   const inRepo = Boolean(run1('git', ['-C', root, 'rev-parse', '--git-dir']).trim())
   const trees = !inRepo ? [] : gitQuiet(root, 'worktree', 'list', '--porcelain').join('\n').split(/\n(?=worktree )/).map((b) => ({ dir: (b.match(/^worktree (.+)$/m) || [])[1], branch: (b.match(/^branch refs\/heads\/(.+)$/m) || [])[1] }))
-  for (const w of trees.filter((t) => t.dir && (fwd(t.dir).startsWith(`${real}.worktrees/`) || fwd(t.dir).startsWith(`${fwd(root)}.worktrees/`)))) {
+  for (const w of trees.filter((t) => t.dir && canon(t.dir).startsWith(wt))) {
     gitQuiet(root, 'worktree', 'remove', '--force', w.dir); fs.rmSync(w.dir, { recursive: true, force: true }); removed++
     if (w.branch && (/^qa-r\d+-\d+$/.test(w.branch) || /^fix-r\d+-lane\d+$/.test(w.branch))) { gitQuiet(root, 'branch', '-D', w.branch); removed++ }
   }
@@ -354,7 +354,6 @@ function initCmd(a = []) {
 // End-of-run cleanup. Deletes only what this list names; everything else stays.
 function cleanup(a) {
   const project = path.resolve(a[0] || '.')
-  const real = fs.realpathSync(project)
   const opt = (f) => { const i = a.indexOf(f); return i >= 0 ? a[i + 1] : null }
   const g = (...args) => gitQuiet(project, ...args)
   const kb = (p) => (p && fs.existsSync(p) ? sizeKb(p) : 0)
@@ -362,9 +361,9 @@ function cleanup(a) {
   const rm = (p, why) => { if (!fs.existsSync(p)) return; const k = kb(p); fs.rmSync(p, { recursive: true, force: true }); gone.push([path.relative(project, p) || p, k, why]) }
 
   // 1. Test worktrees (<project>.worktrees/<key>) and, when the run is done, their qa-r* branches.
-  const fwd = (x) => x.replace(/\\/g, '/') // git prints forward slashes on every OS
+  const wt = `${canon(`${project}.worktrees`)}/`
   for (const w of g('worktree', 'list', '--porcelain').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9)))
-    if (fwd(w).startsWith(`${fwd(real)}.worktrees/`) || fwd(w).startsWith(`${fwd(project)}.worktrees/`)) { const k = kb(w); g('worktree', 'remove', '--force', w); fs.rmSync(w, { recursive: true, force: true }); gone.push([w, k, 'test worktree']) }
+    if (canon(w).startsWith(wt)) { const k = kb(w); g('worktree', 'remove', '--force', w); fs.rmSync(w, { recursive: true, force: true }); gone.push([w, k, 'test worktree']) }
   g('worktree', 'prune')
   rm(`${project}.worktrees`, 'test worktree folder')
   // only this run's runner branches (qa-r<round>-<k>), never a user's qa-release or qa-regression branch
@@ -1212,7 +1211,11 @@ function stopOwnDaemons() {
   return pids.length
 }
 // Same folder? Real paths: `devices claim "$(pwd)"` may record /tmp/… where node sees /private/tmp/…
-const samePath = (x, y) => { const r = (p) => { try { return fs.realpathSync(p) } catch { return path.resolve(p) } }; return Boolean(x && y) && r(x) === r(y) }
+// One spelling for a path, so git's and node's spellings of the same folder compare equal: the OS's own real path
+// (on Windows that expands 8.3 short names like RUNNER~1, which fs.realpathSync leaves), forward slashes, and on
+// Windows one letter case. A path that does not exist is only made absolute.
+const canon = (p) => { let r; try { r = fs.realpathSync.native(p) } catch { r = path.resolve(p) } r = r.replace(/\\/g, '/').replace(/\/$/, ''); return process.platform === 'win32' ? r.toLowerCase() : r }
+const samePath = (x, y) => Boolean(x && y) && canon(x) === canon(y)
 // Frees memory the plugin's way only — its own booted devices (stopDevices: app-factory-* simulators, af-* emulators) and
 // its own Gradle/Kotlin daemons — and measures free memory before and after. Only while this run holds the shared device
 // lock (the lock names this folder, or was taken by this same Claude Code session — device-reset may run in a worktree):
