@@ -122,7 +122,9 @@ if (config === 'after') {
     const before = anrEvents()
     adb('shell', 'am', 'start', '-W', '-n', `${pkg}/.MainActivity`, '--el', 'hang_ms', '90000')
     await sleep(15000) // on screen (a cold start here takes 10–17 s); the first tap puts its main thread to sleep for 90 s
-    for (let k = 0; k < 8; k++) { adb('shell', 'input', 'tap', '540', String(1100 + 20 * k)); await sleep(2000) } // input left waiting
+    // input left waiting — near the top, clear of where the dialog's buttons appear (mid-screen), and no more once it is
+    // up: a tap there would press "Close app" and kill the app (seen on this runner: taps at y 1100–1240)
+    for (let k = 0; k < 8 && !systemDialog(adb('shell', 'dumpsys', 'window')); k++) { adb('shell', 'input', 'tap', '540', '300'); await sleep(2000) }
     const d = await dialogFor(70000)
     hangInfo.push({ dialog: d, newAnrEvents: anrEvents() - before, focus: [...new Set(trace)].slice(-6) })
     return d
