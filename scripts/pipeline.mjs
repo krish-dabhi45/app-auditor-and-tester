@@ -163,13 +163,14 @@ const OWNERS = ['lane1', 'lane2', 'lane3']
 // (measured in VS Code: zsh → …/native-binary/claude → Code Helper; workflow agents run inside that process). A lock whose
 // process has exited belongs to a dead run and is taken over; a live holder is never overridden. No claude ancestor (a
 // plain terminal, Windows, a lock app-factory wrote without a pid) → no pid → never taken over, as before.
-export function claudePid(start = process.ppid, ps = (p) => run1('ps', ['-o', 'ppid=,comm=', '-p', String(p)])) {
+// Windows has no ps: one read of the process table (names lowercased: claude.exe), each parent looked up in it
+const psParent = () => { if (process.platform !== 'win32') return (p) => run1('ps', ['-o', 'ppid=,comm=', '-p', String(p)]); let t; return (p) => (t ||= new Map(processRows().map((r) => [r.pid, `${r.ppid} ${r.exe.toLowerCase()}`]))).get(p) || '' }
+export function claudePid(start = process.ppid, ps = psParent()) {
   if (process.env.APP_FACTORY_HOLDER) return +process.env.APP_FACTORY_HOLDER || null // self-test only
-  if (process.platform === 'win32') return null
   for (let pid = start, i = 0; pid > 1 && i < 40; i++) {
     const m = ps(pid).trim().match(/^(\d+)\s+(.+)$/)
     if (!m) return null
-    if (/(^|\/)claude$/.test(m[2].trim())) return pid
+    if (/(^|[/\\])claude(\.exe)?$/.test(m[2].trim())) return pid
     pid = +m[1]
   }
   return null
@@ -2064,6 +2065,8 @@ function selftest() {
   const fakePs = { 50: '40 /bin/zsh', 40: '30 /Users/x/.vscode/extensions/anthropic.claude-code-2.1.283/resources/native-binary/claude', 30: '1 /Applications/Code' }
   assert.equal(claudePid(50, (p) => fakePs[p] || ''), 40)
   assert.equal(claudePid(30, (p) => fakePs[p] || ''), null)
+  const winPs = { 50: '40 bash.exe', 40: '30 claude.exe', 30: '4 explorer.exe' }, macApp = { 50: '40 /Applications/Claude.app/Contents/MacOS/Claude', 40: '1 launchd' }
+  assert.equal(claudePid(50, (p) => winPs[p] || ''), 40, 'Windows: claude.exe'); assert.equal(claudePid(50, (p) => macApp[p] || ''), null, 'the Claude desktop app is not Claude Code')
   const lockHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lockhome-')), oldHome = process.env.APP_FACTORY_HOME
   process.env.APP_FACTORY_HOME = lockHome
   process.env.APP_FACTORY_HOLDER = String(deadPid); run(['devices', 'claim', '/p/dead'])
