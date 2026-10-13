@@ -57,7 +57,16 @@ if (config === 'before') {
   try { gate = JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk)) } catch (e) { gate = String(e.stderr || e.message).trim() }
   report.realRunGate = typeof gate === 'string' ? gate : 'passed: the emulator and a build beside it fit'
   if (typeof gate === 'string') check('the real run\'s gate refuses only for memory, with the figures', /NOT ENOUGH MEMORY: .*\d+ MB needed/.test(gate) && freeMB() < 7484 + 600, gate)
-  const r = typeof gate === 'string' ? JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk, '--for', 'emulator')) : gate
+  let r = gate
+  if (typeof gate === 'string') {
+    try { r = JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk, '--for', 'emulator')) } catch (e) {
+      // a computer too small to boot it in time: the plugin must stop with its message (untested android), never hang.
+      // Only on 1 core — on 2 or more the emulator must boot and everything below must pass.
+      const msg = String(e.stderr || e.message).trim()
+      check('one core: the emulator does not boot within the plugin\'s 5 minutes, and the plugin says so and stops', report.cores < 2 && /did not boot within 5 minutes — record it with untested android/.test(msg), msg.slice(0, 300))
+      report.results = results; report.ok = results.every((x) => x.ok); fs.writeFileSync(out, JSON.stringify(report, null, 2)); process.exit(report.ok ? 0 : 1)
+    }
+  }
   serial = r.serial; report.boot = { ...r, flags: emulatorFlags().join(' ') }
   check('pipeline.mjs emulator: started, booted and settled, with the plugin\'s flags', r.started && r.serial && r.settle && r.settle.settled, r)
   check('pipeline.mjs emulator: an emulator already running is used as it is (no second one)', JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk, '--for', 'emulator')).serial === serial && run(adbPath, ['devices'], 15000).split('\n').filter((l) => /^emulator-\d+\s+device/.test(l)).length === 1, {})
@@ -112,7 +121,7 @@ if (config === 'after') {
     adb('shell', 'am', 'force-stop', pkg); trace.length = 0
     const before = anrEvents()
     adb('shell', 'am', 'start', '-W', '-n', `${pkg}/.MainActivity`, '--el', 'hang_ms', '90000')
-    await sleep(3000) // the app's main thread is now asleep for 90 s (MainActivity sleeps it 1.5 s after onResume)
+    await sleep(15000) // on screen (a cold start here takes 10–17 s); the first tap puts its main thread to sleep for 90 s
     for (let k = 0; k < 8; k++) { adb('shell', 'input', 'tap', '540', String(1100 + 20 * k)); await sleep(2000) } // input left waiting
     const d = await dialogFor(70000)
     hangInfo.push({ dialog: d, newAnrEvents: anrEvents() - before, focus: [...new Set(trace)].slice(-6) })
