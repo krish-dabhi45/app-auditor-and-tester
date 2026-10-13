@@ -29,6 +29,11 @@ jobs:
       IMAGE: system-images;android-35;${{ matrix.image }};x86_64
       NAME: ${{ matrix.config }}-${{ matrix.cpus }}cpu
     steps:
+      - name: disk space (the runner has ~14 GB free; the SDK, system image, Flutter and Gradle need more)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          df -h / | tail -1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
