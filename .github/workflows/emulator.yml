@@ -75,7 +75,8 @@ jobs:
           $pre xvfb-run -a node scripts/emucheck.mjs --config ${{ matrix.config }} --avd af-ci \
             --apk "$RUNNER_TEMP/emuapp/build/app/outputs/flutter-apk/app-debug.apk" --pkg com.afci.emuapp --app "$RUNNER_TEMP/emuapp" \
             --writer-cpu writer-cpu.txt --out "emucheck-$NAME.json" 2>&1 | tee "emucheck-$NAME.log"
-          cp ~/.app-factory/emulator-af-ci.log "emulator-$NAME.log" 2>/dev/null || true
+      - if: always()
+        run: cp ~/.app-factory/emulator-af-ci.log "emulator-$NAME.log" 2>/dev/null || cp ~/.app-factory-before-emulator.log "emulator-$NAME.log" 2>/dev/null || true
       - if: always()
         uses: actions/upload-artifact@v4
         with:

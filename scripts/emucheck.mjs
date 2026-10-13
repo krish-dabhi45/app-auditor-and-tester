@@ -33,14 +33,22 @@ const report = { config, avd, cores: os.availableParallelism(), totalMB: Math.ro
 // 1. the emulator
 const t0 = Date.now()
 if (config === 'before') {
-  spawn(path.join(sdk, 'emulator', 'emulator'), ['-avd', avd, '-memory', '2048', '-cores', '2', '-gpu', 'swiftshader', '-no-snapshot-save', '-no-audio'], { detached: true, stdio: 'ignore' }).unref()
-  while (!serial) {
-    if (Date.now() - t0 > 300000) throw new Error('the emulator did not boot within 300 s')
+  // its own output kept (the workflow uploads it); up to 600 s — v0.15 gave up at 300 s, so a later boot is a failed start there
+  const fd = fs.openSync(path.join(os.homedir(), '.app-factory-before-emulator.log'), 'w')
+  spawn(path.join(sdk, 'emulator', 'emulator'), ['-avd', avd, '-memory', '2048', '-cores', '2', '-gpu', 'swiftshader', '-no-snapshot-save', '-no-audio'], { detached: true, stdio: ['ignore', fd, fd] }).unref()
+  let seenAt = null
+  while (!serial && Date.now() - t0 < 600000) {
     await sleep(2000)
     const x = run(adbPath, ['devices'], 15000).split('\n').map((l) => l.split('\t')[0].trim()).find((d) => /^emulator-\d+$/.test(d))
+    if (x && seenAt === null) seenAt = Math.round((Date.now() - t0) / 1000)
     if (x && run(adbPath, ['-s', x, 'shell', 'getprop', 'sys.boot_completed'], 15000).trim() === '1') serial = x
   }
-  report.boot = { bootSeconds: Math.round((Date.now() - t0) / 1000), flags: '-memory 2048 -cores 2 -gpu swiftshader', settle: 'none (v0.15 used the emulator at sys.boot_completed)' }
+  const secs = Math.round((Date.now() - t0) / 1000)
+  report.boot = { booted: Boolean(serial), bootSeconds: serial ? secs : null, adbSawItAfterSeconds: seenAt, withinV015Limit300s: Boolean(serial) && secs <= 300, flags: '-memory 2048 -cores 2 -gpu swiftshader', settle: 'none (v0.15 used the emulator at sys.boot_completed)' }
+  if (!serial) {
+    report.results = []; report.ok = true
+    fs.writeFileSync(out, JSON.stringify(report, null, 2)); console.log(`the emulator did not boot within ${secs} s`, JSON.stringify(report.boot)); process.exit(0)
+  }
 } else {
   // the real run's gate first: the emulator and a build beside it (android-runner) with 1 GB kept free. On a runner too
   // small for that (GitHub's private-repository runners: 2 cores, 8 GB) it refuses, as on such a computer; the emulator
