@@ -210,7 +210,9 @@ function takeLock(f, info, sameSession = false) {
     try { fs.writeFileSync(f, JSON.stringify(info), { flag: 'wx' }); return null } catch { /* held */ }
     const raw = (() => { try { return fs.readFileSync(f, 'utf8') } catch { return null } })()
     if (raw === null) { sleepMs(10); continue } // released meanwhile, or (Windows) still being removed
-    const h = lockInfo(f) || {}
+    // the holder from what was just read — never a second read: the file may be gone by then, and an empty holder would
+    // make this claimer give up on a lock nobody holds (seen on windows-latest: a race with no winner)
+    const h = (() => { try { return JSON.parse(raw) } catch { return { since: raw.trim() } } })()
     const exited = h.pid && pidAlive(h.pid) === false, mine = sameSession && h.pid && h.pid === info.pid
     if (!exited && !mine) return h
     try { fs.mkdirSync(guard) } catch {
@@ -219,7 +221,8 @@ function takeLock(f, info, sameSession = false) {
     }
     try {
       if ((() => { try { return fs.readFileSync(f, 'utf8') } catch { return null } })() === raw) {
-        fs.rmSync(f, { force: true })
+        // Windows refuses to remove a file another claimer has open at that instant (EPERM): try again, never give up
+        try { fs.rmSync(f, { force: true }) } catch { sleepMs(10); continue }
         info.tookOverFrom = `${h.project || 'a run'} (Claude Code process ${h.pid}, ${mine ? 'this session — an earlier run in it ended without releasing' : 'exited'})`
       }
     } finally { fs.rmSync(guard, { recursive: true, force: true }) }
@@ -2323,7 +2326,7 @@ function selftest() {
     fs.writeFileSync(path.join(raceHome, 'devices.lock'), JSON.stringify({ project: '/p/dead', since: 't', pid: deadPid }))
     const out = sh(`for p in a b c; do APP_FACTORY_HOME="${raceHome}" APP_FACTORY_HOLDER=${process.pid} node "${process.argv[1]}" devices claim /p/$p 2>&1 & done; wait`, { encoding: 'utf8' })
     const won = (out.match(/devices claimed for/g) || []).length
-    if (won !== 1) wrong.push(won)
+    if (won !== 1) wrong.push(`${won} winner(s): ${out.replace(/\s+/g, ' ').slice(0, 300)}`)
   }
   assert.deepEqual(wrong, [], 'each race for a dead lock has exactly one winner — listed: the winners of each race that did not')
 
