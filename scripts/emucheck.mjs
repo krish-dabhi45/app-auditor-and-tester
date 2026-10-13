@@ -63,7 +63,7 @@ if (config === 'before') {
       // a computer too small to boot it in time: the plugin must stop with its message (untested android), never hang.
       // Only on 1 core — on 2 or more the emulator must boot and everything below must pass.
       const msg = String(e.stderr || e.message).trim()
-      check('one core: the emulator does not boot within the plugin\'s 5 minutes, and the plugin says so and stops', report.cores < 2 && /did not boot within 5 minutes — record it with untested android/.test(msg), msg.slice(0, 300))
+      check('one core: the emulator does not boot within the plugin\'s 5 minutes, and the plugin says so and stops', report.cores < 2 && /did not boot within 5 minutes: [^]* — record it with untested android/.test(msg), msg.slice(0, 300))
       report.results = results; report.ok = results.every((x) => x.ok); fs.writeFileSync(out, JSON.stringify(report, null, 2)); process.exit(report.ok ? 0 : 1)
     }
   }
