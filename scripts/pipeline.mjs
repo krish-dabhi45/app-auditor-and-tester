@@ -1345,16 +1345,19 @@ function bootEmulator(sdk, avd, extra = []) {
   if (!serial) throw new Error(`${avd} did not boot within 5 minutes: ${tail()} — record it with untested android`)
   return { serial, bootSeconds: Math.round((Date.now() - t0) / 1000), ...(soft ? { gpuFallback: '-gpu auto exited at start; started with swiftshader_indirect (software)' } : {}) }
 }
-// emulator <af-…> --root <project> [--sdk <dir>] — the one way a run starts the Android emulator. One already running is
-// used as it is; otherwise room is made (make-room --for android-runner: NOT ENOUGH MEMORY when it does not fit with
-// 1 GB kept free), 6 GB of disk checked, it is started and booted. Either way it is settled before the serial is returned.
+// emulator <af-…> --root <project> [--sdk <dir>] [--for emulator] — the one way a run starts the Android emulator. One
+// already running is used as it is; otherwise room is made (make-room --for android-runner: NOT ENOUGH MEMORY unless the
+// emulator and a build beside it fit with 1 GB kept free — --for emulator: the emulator alone, when nothing is built beside
+// it), 6 GB of disk checked, it is started and booted. Either way it is settled before the serial is returned.
 function emulatorCmd(a) {
   const o = optOf(a), avd = a[0], sdk = o('--sdk') || findTools().androidSdk
   if (!avd || !avd.startsWith('af-')) throw new Error('emulator <af-… avd> --root <project> [--sdk <dir>] — only the plugin\'s own emulators')
   if (!sdk) throw new Error('no Android SDK found — pass --sdk')
+  const kind = o('--for') || 'android-runner'
+  if (!['android-runner', 'emulator'].includes(kind)) throw new Error(`emulator: --for android-runner (the default) or emulator, got "${kind}"`)
   let serial = runningSerial(sdk, avd), boot = { started: false }
   if (!serial) {
-    makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', 'android-runner'])
+    makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', kind])
     const avdHome = path.join(os.homedir(), '.android'), st = fs.statfsSync(fs.existsSync(avdHome) ? avdHome : os.homedir()), gb = Math.floor((st.bavail * st.bsize) / 1073741824)
     if (gb < 6) throw new Error(`NOT ENOUGH DISK: ${gb} GB free, 6 GB needed — do not start the emulator; record it with untested android`)
     boot = { started: true, ...bootEmulator(sdk, avd) }
@@ -2413,6 +2416,8 @@ function selftest() {
   }
   // the emulator: -gpu auto on every OS (the host GPU, else software), software forced only by the user's knob
   assert.deepEqual(emulatorFlags({}), ['-memory', '2048', '-cores', '2', '-gpu', 'auto'])
+  assert.throws(() => run(['emulator', 'af-x', '--sdk', os.tmpdir(), '--for', 'writer']), /--for android-runner \(the default\) or emulator/)
+  assert.throws(() => run(['emulator', 'Pixel_8', '--sdk', os.tmpdir()]), /only the plugin's own emulators/)
   assert.deepEqual(emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'swiftshader_indirect' }).slice(-2), ['-gpu', 'swiftshader_indirect'])
   assert.throws(() => emulatorFlags({ APP_FACTORY_EMULATOR_GPU: 'auto -wipe-data' }), /must be an emulator -gpu mode/)
   // settled: two 3 s samples in a row ≤ 50% busy; steal (the host taking the CPU) counts as busy

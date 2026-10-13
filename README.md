@@ -78,7 +78,7 @@ Then, in a new Claude Code chat in that app: `/app-auditor-and-tester:test-app`.
 | `scripts/memcheck.mjs` | Checks the memory figures below against the OS's own numbers |
 | `.github/workflows/memory.yml` | Runs `memcheck.mjs` + every self-test on real Linux/Windows/macOS runners |
 | `scripts/emucheck.mjs` | Runs the Android emulator the plugin's way and counts "isn't responding" (ANR) events, before vs after |
-| `.github/workflows/emulator.yml` | Runs `emucheck.mjs` on a Linux runner with KVM: v0.15's setup, this one, and this one on 2 CPUs |
+| `.github/workflows/emulator.yml` | Runs `emucheck.mjs` on a Linux runner with KVM: v0.15's setup, this one, and this one on 1 CPU |
 | `scripts/notify.mjs`, `hooks/hooks.json` | Desktop notification when Claude needs you |
 | `scripts/run-report.mjs`, `scripts/configure.mjs` | Run measurement; this machine's paths |
 

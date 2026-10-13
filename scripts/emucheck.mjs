@@ -42,10 +42,17 @@ if (config === 'before') {
   }
   report.boot = { bootSeconds: Math.round((Date.now() - t0) / 1000), flags: '-memory 2048 -cores 2 -gpu swiftshader', settle: 'none (v0.15 used the emulator at sys.boot_completed)' }
 } else {
-  const r = JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk))
+  // the real run's gate first: the emulator and a build beside it (android-runner) with 1 GB kept free. On a runner too
+  // small for that (GitHub's private-repository runners: 2 cores, 8 GB) it refuses, as on such a computer; the emulator
+  // alone (--for emulator, the gate device-reset uses) is then started for the rest of the check.
+  let gate
+  try { gate = JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk)) } catch (e) { gate = String(e.stderr || e.message).trim() }
+  report.realRunGate = typeof gate === 'string' ? gate : 'passed: the emulator and a build beside it fit'
+  if (typeof gate === 'string') check('the real run\'s gate refuses only for memory, with the figures', /NOT ENOUGH MEMORY: .*\d+ MB needed/.test(gate) && freeMB() < 7484 + 600, gate)
+  const r = typeof gate === 'string' ? JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk, '--for', 'emulator')) : gate
   serial = r.serial; report.boot = { ...r, flags: emulatorFlags().join(' ') }
   check('pipeline.mjs emulator: started, booted and settled, with the plugin\'s flags', r.started && r.serial && r.settle && r.settle.settled, r)
-  check('pipeline.mjs emulator: an emulator already running is used as it is (no second one)', JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk)).serial === serial && run(adbPath, ['devices'], 15000).split('\n').filter((l) => /^emulator-\d+\s+device/.test(l)).length === 1, {})
+  check('pipeline.mjs emulator: an emulator already running is used as it is (no second one)', JSON.parse(pipe('emulator', avd, '--root', appDir, '--sdk', sdk, '--for', 'emulator')).serial === serial && run(adbPath, ['devices'], 15000).split('\n').filter((l) => /^emulator-\d+\s+device/.test(l)).length === 1, {})
 }
 report.renderer = adb('shell', 'dumpsys SurfaceFlinger | grep -m 1 GLES').trim()
 report.image = run(process.execPath, [P, 'avd-image', avd]).trim()

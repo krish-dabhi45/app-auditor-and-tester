@@ -2,7 +2,8 @@
 #   before — v0.15: the Play Store image, -gpu swiftshader, the app used at sys.boot_completed, as many test writers as
 #            memory allowed at normal priority, no answer to the dialog;
 #   after  — this version: pipeline.mjs emulator (google_apis image, -gpu auto, settled), capacity writer's count at
-#            nice -n 10, probe answering real dialogs — on the whole runner and confined to 2 CPUs (a small computer).
+#            nice -n 10, probe answering real dialogs — on the whole runner (2 cores, 8 GB for a private repository) and
+#            confined to 1 CPU (the smallest computer).
 # scripts/emucheck.mjs does the work; the last job commits every result to the branch ci-emulator-results.
 name: emulator
 on:
@@ -19,7 +20,7 @@ jobs:
         include:
           - { config: before, image: google_apis_playstore, cpus: all }
           - { config: after, image: google_apis, cpus: all }
-          - { config: after, image: google_apis, cpus: '2' }
+          - { config: after, image: google_apis, cpus: '1' }
     runs-on: ubuntu-latest
     timeout-minutes: 75
     defaults:
