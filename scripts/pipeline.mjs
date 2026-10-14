@@ -668,10 +668,31 @@ const nameRx = (tmpl) => new RegExp(`^${tmpl.split(/\$\{[^}]*\}|\$[A-Za-z_]\w*/)
 // never hands a test's results to the test that now sits on its old line (an audit showed a skipped N6 test failing
 // with N7's results, and N7's test "not run"). [found] = the whole scan: a test is moved to a new line only when no
 // test of its name is still on its old one.
+// The platforms the size cases a finding names stand for (fits_screen.dart: phoneCases, landscapeCases, tabletCases):
+// iPhone and iPad cases are iOS; the Android cases are Android — but not at text ×3, a size no Android phone has (its
+// largest font is ×2). Null when the text names no case (a problem seen on a device: its platform is the device's).
+export function casePlatforms(t) {
+  const ios = /\b(iPhone|iPad)\b[^,;'"\n]{0,24}?\d{3,4}x\d{3,4}/.test(t)
+  const android = [...t.matchAll(/\b(compact 320x568|Android 411x914|Android landscape 914x411|Android tablet 800x1280)/g)]
+  if (!ios && !android.length) return null
+  return { ios, android: android.some((m) => !/^[^;'"\n]{0,14}[x×]\s*3\b/.test(t.slice(m.index + m[0].length))), androidX3: android.length > 0 }
+}
+// a widget-test finding filed for a platform its cases do not show — the mistake behind 11 "Android" problems in an
+// audit where only Android ran (iPhone landscape, iPhone-only screens, text ×3): refused with what to file instead
+export function osMismatch(on, t) {
+  const c = casePlatforms(t)
+  if (!c) return null
+  const want = c.ios && c.android ? 'both' : c.ios ? 'ios' : c.android ? 'android' : null
+  if (!want) return 'the only cases named are Android sizes at text ×3 — no phone has that (Android\'s largest font is ×2), so it is no finding on its own; name an iPhone case or an Android case at ×1/×2 that fails'
+  const claimed = on === 'both' ? ['ios', 'android'] : [on]
+  const missing = claimed.filter((k) => !c[k])
+  return missing.length ? `--os ${on} does not match the cases this finding names: they show ${want === 'both' ? 'iOS and Android' : want === 'ios' ? 'iOS only (iPhone/iPad cases, or text ×3)' : 'Android only'} — file --os ${want}, or name the ${missing.map((k) => (k === 'ios' ? 'iPhone case' : 'Android case at text ×1/×2')).join(' and the ')} it also fails on (rule E6)` : null
+}
 function register(s, t, found) {
   const tests = (s.tests ||= {}), same = (x) => x.file === t.file && x.name === t.name
   const stays = (x) => found.some((f) => f.file === x.file && f.name === x.name && f.line === x.line)
-  const old = Object.values(tests).find((x) => same(x) && x.line === t.line) || (found && Object.values(tests).find((x) => same(x) && !stays(x)))
+  const near = (xs) => xs.sort((x, y) => Math.abs(x.line - t.line) - Math.abs(y.line - t.line))[0] // two of one name: the nearest
+  const old = Object.values(tests).find((x) => same(x) && x.line === t.line) || (found && near(Object.values(tests).filter((x) => same(x) && !stays(x))))
   if (old) { Object.assign(old, t); delete old.gone; return [old, false] }
   const id = `T${Math.max(0, ...Object.keys(tests).map(nodeNum)) + 1}`
   return [(tests[id] = { id, ...t, created: now(), results: {} }), true]
@@ -1649,8 +1670,9 @@ function run([cmd, ...a]) {
     const usage = `finding add <Nn or -> <critical|major|minor> --kind <${FINDING_KINDS.join('|')}> --os <ios|android|both> [--impact "<what the user sees, in plain words>"] [--test "<test name>"] <text...>`
     if (!feature || !['critical', 'major', 'minor'].includes(severity) || !text.length) throw new Error(usage)
     if (!FINDING_KINDS.includes(kind)) throw new Error(`--kind is required: one of ${FINDING_KINDS.join(', ')} — ${usage}`)
-    // the report groups every problem by platform: where it was seen (a widget test finding is in shared code: both)
-    if (!OSES.includes(on)) throw new Error(`--os is required: ios, android or both (where the problem happens; a widget-test finding is in shared Dart code: both) — ${usage}`)
+    // the report groups every problem by platform: where it happens — never the platform that happened to run (rule E6)
+    if (!OSES.includes(on)) throw new Error(`--os is required: ios, android or both — where the problem happens: the device's platform, or for a widget test the platform of the size cases it fails on (rule E6) — ${usage}`)
+    if (kind !== 'test' && !/^DECIDED:/.test(text.join(' '))) { const bad = osMismatch(on, `${impact || ''} ${text.join(' ')}`); if (bad) throw new Error(bad) }
     // the audit report is read by someone who does not read code: a problem that matters says what the user sees
     if (severity !== 'minor' && (!impact || impact.trim().length < 15)) throw new Error(`a ${severity} finding needs --impact "<what the user sees or cannot do, in plain words — no widget names>" — ${usage}`)
     const id = `X${s.findings.length + 1}`
@@ -2172,6 +2194,22 @@ function selftest() {
     assert.equal(st.tests.T1.line, 9, 'N7 moved with its results'); assert.equal(st.tests.T1.results.widget.status, 'failed')
     assert.equal(st.tests.T2.name, 'N6 Video fits every size'); assert.deepEqual(st.tests.T2.results, {}, 'N6 has no result of its own')
     assert.equal(kindOf('test/app_auditor_and_tester/h_responsive_test.dart', 'N13 search filters the channels'), 'widget', 'a behaviour test in a responsive file is no size matrix') }
+  // two tests of one name, the first deleted: the survivor keeps its own results, never the deleted one's
+  { const st = { tests: {} }, f = 'test/app_auditor_and_tester/h_responsive_test.dart', t3 = { name: 'N3 fits ${c.name}', file: f, line: 3, kind: 'size matrix (widget)', nodes: ['N3'], skip: false }, t10 = { ...t3, line: 10 }
+    register(st, t3, [t3, t10]); register(st, t10, [t3, t10]); st.tests.T2.results = { widget: { status: 'passed', runs: { x: 'passed' } } }
+    const t9 = { ...t3, line: 9 }; register(st, t9, [t9])
+    assert.equal(st.tests.T2.line, 9, 'the nearest one of that name moved'); assert.equal(st.tests.T1.line, 3) }
+  // --os is checked against the size cases the finding names: the findings of a real audit, as filed then
+  const fa = (os, t) => run(['finding', 'add', 'N2', 'major', '--kind', 'layout', '--os', os, '--impact', 'the Continue button runs off the screen', t])
+  assert.throws(() => fa('android', 'R4 Intro on iPhone SE landscape 667x375, text ×2: RenderFlex overflowed by 69 pixels'), /--os android does not match[^]*file --os ios/, 'X1: an iPhone-landscape problem is never Android')
+  assert.throws(() => fa('android', 'R4/R7 Privacy Policy on compact 320x568 text x3: overflowed by 43 pixels. Every other case and text size passes.'), /Android sizes at text ×3 — no phone has that/, 'X43: an Android case at ×3 is no real phone')
+  assert.throws(() => fa('android', 'R4 Import Playlist URL on compact 320x568, text x3 - the same title bar on N8 (x3)'), /no phone has that/, 'X12 as filed')
+  assert.throws(() => fa('both', 'How to Add Playlist on iPhone SE landscape 667x375 x1: the step is outside the screen'), /--os both does not match[^]*file --os ios/, '"both" needs an Android case too')
+  assert.throws(() => run(['finding', 'add', 'N2', 'major', '--kind', 'layout', '--impact', 'the Continue button runs off the screen', 'x']), /--os is required[^]*never the platform that happened to run|--os is required[^]*the platform of the size cases it fails on/)
+  assert.equal(osMismatch('android', 'N9 on compact 320x568 text x2.0: overflowed by 80 pixels'), null)
+  assert.equal(osMismatch('both', 'compact 320x568 x2 overflowed by 395 pixels; iPhone SE landscape 667x375 x1 outside'), null)
+  assert.equal(osMismatch('ios', 'Premium offer on iPhone SE landscape 667x375, text ×1'), null)
+  assert.equal(osMismatch('android', 'Unhandled exception in the device log (emulator-5554), as on an iPhone'), null, 'a device finding names no case: its device decides')
   // template names match whole names only: "fits ${x}" is not "N5 Delete item? fits every size"
   assert.equal(nameRx('fits ${c.name}').test('N5 Delete item? fits every size'), false)
   assert.equal(nameRx('N3 fits ${c.name}').test('N3 fits iPhone SE 375x667'), true)
