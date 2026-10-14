@@ -42,7 +42,13 @@ const tabletCases = [
 // The view as a device reports it: viewPadding = the system bars; padding = what is left of them above the keyboard
 // (Flutter: padding = max(0, viewPadding − viewInsets)); viewInsets = the keyboard. Scaffold, SafeArea, AppBar,
 // BottomNavigationBar and the FAB each read the one they read on a device.
+// The text scale the screen is pumped at — every failure names it: "<case> text ×<scale>: …", the one form the plugin reads
+// to tell a problem at the default text size on a normal phone from one only at a large text size.
+double _scale = 1;
+String _at(ScreenCase c) => '${c.name} text ×${_scale == _scale.roundToDouble() ? _scale.toInt() : _scale}';
+
 void _apply(WidgetTester tester, ScreenCase c, double textScale, double keyboard) {
+  _scale = textScale;
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = c.size;
   tester.view.viewPadding = FakeViewPadding(top: c.top, bottom: c.bottom);
@@ -107,7 +113,7 @@ RenderObject? _commonLayout(RenderObject a, RenderObject b) {
 /// Returns the tap targets smaller than the platform minimum (R8 — reported, not failed: enlarging one changes the look).
 Future<List<String>> expectFitsScreen(WidgetTester tester, ScreenCase c,
     {bool fullText = true, List<String> mayTruncate = const []}) async {
-  expect(tester.takeException(), isNull, reason: '${c.name}: overflow or layout error');
+  expect(tester.takeException(), isNull, reason: '${_at(c)}: overflow or layout error');
   final keyboard = tester.view.viewInsets.bottom;
   final screen = (Offset.zero & c.size).inflate(0.5);
   final safe = Rect.fromLTRB(0, c.top, c.size.width, c.size.height - (keyboard > c.bottom ? keyboard : c.bottom)).inflate(0.5);
@@ -127,12 +133,12 @@ Future<List<String>> expectFitsScreen(WidgetTester tester, ScreenCase c,
     final r = _rect(box);
     if (r.height > c.size.height || r.width > c.size.width) continue; // a container larger than the screen
     final what = '${e.widget.runtimeType} at $r';
-    expect(screen.contains(r.topLeft) && screen.contains(r.bottomRight), isTrue, reason: '${c.name}: $what is outside the screen');
+    expect(screen.contains(r.topLeft) && screen.contains(r.bottomRight), isTrue, reason: '${_at(c)}: $what is outside the screen');
     expect(safe.contains(r.topLeft) && safe.contains(r.bottomRight), isTrue,
-        reason: '${c.name}: $what is under ${keyboard > 0 ? 'the keyboard' : 'a system bar'} (safe area $safe)');
+        reason: '${_at(c)}: $what is under ${keyboard > 0 ? 'the keyboard' : 'a system bar'} (safe area $safe)');
     final min = c.android ? 48.0 : 44.0;
     // one report per target: a button or InkWell builds its own GestureDetector with the same rect
-    if (!isField && (r.width < min - 0.5 || r.height < min - 0.5) && smallRects.add(r)) small.add('${c.name}: $what is under $min×$min');
+    if (!isField && (r.width < min - 0.5 || r.height < min - 0.5) && smallRects.add(r)) small.add('${_at(c)}: $what is under $min×$min');
   }
   // Tap targets that one layout widget places side by side and that partly cover each other: a tap meant for one lands
   // on the other (v4: tab items 110 pt wide in a Row, overlapping by 11 pt on every phone).
@@ -146,7 +152,7 @@ Future<List<String>> expectFitsScreen(WidgetTester tester, ScreenCase c,
       if (o.width <= 0.5 || o.height <= 0.5 || a.expandToInclude(b) == a || a.expandToInclude(b) == b) continue;
       final layout = _commonLayout(boxes[i].value, boxes[j].value);
       if (layout is! RenderFlex && layout is! RenderStack && layout is! RenderWrap) continue;
-      fail('${c.name}: ${boxes[i].key} $a and ${boxes[j].key} $b overlap by ${o.width.toStringAsFixed(1)}×${o.height.toStringAsFixed(1)} pt in one ${layout.runtimeType}');
+      fail('${_at(c)}: ${boxes[i].key} $a and ${boxes[j].key} $b overlap by ${o.width.toStringAsFixed(1)}×${o.height.toStringAsFixed(1)} pt in one ${layout.runtimeType}');
     }
   }
   if (!fullText || keyboard > 0) return small;
@@ -156,7 +162,7 @@ Future<List<String>> expectFitsScreen(WidgetTester tester, ScreenCase c,
     final cut = p.didExceedMaxLines ||
         p.getMinIntrinsicHeight(p.size.width) > p.size.height + 0.5 ||
         (!p.softWrap && p.getMaxIntrinsicWidth(double.infinity) > p.size.width + 0.5);
-    expect(cut, isFalse, reason: '${c.name}: "$text" is cut off');
+    expect(cut, isFalse, reason: '${_at(c)}: "$text" is cut off');
   }
   return small;
 }

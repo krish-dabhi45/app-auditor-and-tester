@@ -17,6 +17,7 @@ Future<void> fails(WidgetTester t, ScreenCase c, Widget w, Pattern why, {double 
   try { await expectFitsScreen(t, c); } catch (e) { err = e; }
   expect(err, isA<TestFailure>(), reason: 'expected a failure on ${c.name}');
   expect(err.toString(), contains(why));
+  expect(err.toString(), contains('${c.name} text ×${textScale.toInt()}:'), reason: 'every failure names its case and text size');
 }
 
 void main() {

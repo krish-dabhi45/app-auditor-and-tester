@@ -48,10 +48,10 @@
 //   host [--root <app>] [--sdk <dir>] — this computer (os; ios = Xcode installed; androidSdk) and the app (iosProject, androidProject)
 //   freemem | freedisk [<dir>] — memory the devices can use (MB); free disk (GB)
 //   capacity <ios-sim|ios-runner|emulator|android-runner|writer> [--max <n>] [--beside <kind,…>] — how many fit now:
-//                              (available − 1 GB kept free − what runs beside) ÷ the cost of one; eachMB with its basis
+//                              (available − the reserve (1 GB; none on macOS) − what runs beside) ÷ the cost of one; eachMB with its basis
 //   make-room [--root <app>] [--gradle-only] [--for <kind>] [--sdk <dir>] — frees memory the plugin's way only, while this
 //                              run holds the device lock: its own booted devices (measuring each one's footprint first) and its
-//                              own (capped) Gradle/Kotlin daemons; --for: refuses unless one of that kind fits with 1 GB still free
+//                              own (capped) Gradle/Kotlin daemons; --for: refuses unless one of that kind fits with the reserve still free
 //   stale <log> [--minutes 10] [--device <id> --platform ios|android --app <id> --sdk <dir>] — a device test run: finished, running or stalled
 //   probe <udid|serial> --platform ios|android [--app <id>] [--sdk <dir>] — by hand: device up, app running, a hash of the screen
 //   app-restart <udid|serial> --platform ios|android --app <id> [--sdk <dir>] — stuck, first: stops that device's flutter processes and the app
@@ -727,6 +727,11 @@ function testcasesCmd(s, root) {
   const live = Object.values(s.tests || {}).filter((x) => !x.gone), orphan = unexplained(s, live)
   return `test cases: ${live.length} (${added} new) — ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${live.filter((x) => x.kind === k).length}`).join(', ')}${live.some((x) => x.skip) ? `; skipped in the source (device-only): ${live.filter((x) => x.skip).length}` : ''}${orphan.length ? `; FAILING WITH NO FINDING THAT NAMES THEM (fix the test, or file the problem with --test): ${orphan.map((t) => `${t.id} ${t.name}`).join('; ')}` : ''}`
 }
+// The size cases a failure names, as fits_screen.dart prints them: "<case> text ×<scale>:" (the case at that text size).
+export const caseLabels = (t) => [...new Set([...String(t || '').matchAll(/\b((?:compact|iPhone|iPad|Android)[^:\n×]{0,40}?\d{3,4}x\d{3,4}) text ×(\d(?:\.\d+)?):/g)].map((m) => `${m[1]} text ×${m[2]}`))]
+// at the default text size on an upright phone most people have — not only large text, landscape or the 320-wide phone
+const NORMAL_PHONES = ['iPhone SE 375x667', 'iPhone 17 Pro 402x874', 'iPhone 17 Pro Max 440x956', 'Android 411x914']
+export const atNormal = (labels) => labels.some((l) => NORMAL_PHONES.some((c) => l === `${c} text ×1`))
 // One JSON report → each test that ran: { name, file, line, status }. A test file that did not load (a compile error)
 // → { file, status: 'did not load' }; a test that started but never ended (the run was stopped) → 'not finished'.
 export function parseJsonReport(text, root) {
@@ -738,9 +743,10 @@ export function parseJsonReport(text, root) {
     const r = path.relative(root, p).replace(/\\/g, '/')
     return r.startsWith('..') ? p : r
   }
-  const started = new Map(), suites = new Map(), out = []
+  const started = new Map(), suites = new Map(), out = [], said = new Map()
   for (const l of text.split('\n')) {
     let e; try { e = JSON.parse(l) } catch { continue }
+    if (e.type === 'print' || e.type === 'error') said.set(e.testID, `${said.get(e.testID) || ''}\n${e.message || e.error || ''}`)
     if (e.type === 'suite') suites.set(e.suite.id, rel(e.suite.path))
     if (e.type === 'testStart') started.set(e.test.id, e.test)
     if (e.type !== 'testDone') continue
@@ -749,7 +755,8 @@ export function parseJsonReport(text, root) {
     if (t.url == null && /^loading /.test(t.name)) { if (e.result !== 'success') out.push({ file: suites.get(t.suiteID), status: 'did not load' }); continue }
     if (e.hidden) continue
     const file = t.root_url ? rel(t.root_url) : rel(t.url), line = t.root_line ?? t.line
-    out.push({ name: t.name, file, line, status: e.skipped ? 'skipped' : e.result === 'success' ? 'passed' : 'failed' })
+    const status = e.skipped ? 'skipped' : e.result === 'success' ? 'passed' : 'failed', fails = status === 'failed' ? caseLabels(said.get(e.testID)) : []
+    out.push({ name: t.name, file, line, status, ...(fails.length ? { fails } : {}) })
   }
   for (const t of started.values()) if (t.url != null || t.root_url != null) out.push({ name: t.name, file: t.root_url ? rel(t.root_url) : rel(t.url), line: t.root_line ?? t.line, status: 'not finished' })
   return out
@@ -765,14 +772,14 @@ function resultsCmd(s, a) {
   const ran = [...new Set(rs.map((r) => r.file).filter((f) => f && TEST_DIRS.some((d) => f.startsWith(`${d}/`))))]
   rescan(s, root, ran)
   const srcLine = (f, n) => { try { return (fs.readFileSync(path.join(root, f), 'utf8').split('\n')[n - 1] || '').trim() } catch { return '' } }
-  const set = (t, name, status) => { const k = (t.results[on] ||= { runs: {} }); k.runs[name] = status; k.at = now(); const st = Object.values(k.runs); k.status = st.includes('failed') || st.includes('did not load') ? 'failed' : st.includes('not finished') ? 'not finished' : st.every((x) => x === 'skipped') ? 'skipped' : 'passed' }
+  const set = (t, name, status, fails) => { const k = (t.results[on] ||= { runs: {} }); k.runs[name] = status; k.at = now(); if (fails) (k.fails ||= {})[name] = fails; else if (k.fails) delete k.fails[name]; const st = Object.values(k.runs); k.status = st.includes('failed') || st.includes('did not load') ? 'failed' : st.includes('not finished') ? 'not finished' : st.every((x) => x === 'skipped') ? 'skipped' : 'passed' }
   for (const r of rs) {
     if (r.status === 'did not load') { for (const t of Object.values(s.tests || {})) if (!t.gone && t.file === r.file) set(t, '(the file did not load)', 'did not load'); continue }
     if (!TEST_DIRS.some((d) => r.file.startsWith(`${d}/`))) continue // the app's own tests: not this plugin's test cases
     let t = Object.values(s.tests || {}).find((x) => !x.gone && x.file === r.file && x.line === r.line)
     // a test defined through a helper the scan cannot see: the run is the evidence that it exists
     if (!t) t = register(s, { name: r.name, file: r.file, line: r.line, kind: kindOf(r.file, r.name), nodes: [...acIds(r.name)], skip: false, fromRun: true, src: srcLine(r.file, r.line) })[0]
-    set(t, r.name, r.status)
+    set(t, r.name, r.status, r.fails)
   }
   save(s)
   const count = (x) => rs.filter((r) => r.status === x).length
@@ -896,9 +903,15 @@ export function auditReportMd(s) {
   const deviceOnly = tests.filter((t) => t.skip), orphanT = unexplained(s, tests)
   const top = [...by('critical', listed), ...by('major', listed)]
   const openTop = top.filter(unfixed)
+  // does it show at the default text size on an upright phone most people have? From the "<case> text ×N" lines in the
+  // finding, else from the failures of tests only it covers; unknown when neither names a case (a device finding)
+  const labelsOf = (f) => { const own = caseLabels(`${f.impact || ''} ${f.text}`); if (own.length) return own
+    return [...new Set(tests.filter((t) => covers(tests, f, t) && listed.filter((g) => covers(tests, g, t)).length === 1).flatMap((t) => Object.values(t.results || {}).flatMap((r) => Object.values(r.fails || {}).flat())))] }
+  const reach = (f) => { const l = labelsOf(f); return !l.length ? null : atNormal(l) }
+  const reachCell = (f) => ({ true: 'yes', false: 'no — only at large text, in landscape or on the 320-wide phone', null: '—' }[reach(f)])
   // nothing in the report is cut short: section 4 is where a problem's whole record is
-  const topRow = (f) => `| ${f.id} | ${f.severity} | ${catOf(f)} | ${osLabel(f)} | ${cell(foundHow(f))} | ${node(f.feature)} | ${cell(f.impact || f.text, Infinity)} | ${evidence(f)} | ${state(f)} |`
-  const item = (f) => [`- **${f.id}** · ${f.severity} · ${osLabel(f)} · ${foundHow(f)} · ${node(f.feature)} · **${state(f)}** — ${cell(f.impact || f.text, Infinity).replace(/\\\|/g, '|')}`,
+  const topRow = (f) => `| ${f.id} | ${f.severity} | ${catOf(f)} | ${osLabel(f)} | ${cell(foundHow(f))} | ${node(f.feature)} | ${cell(f.impact || f.text, Infinity)} | ${evidence(f)} | ${state(f)} | ${reachCell(f)} |`
+  const item = (f) => [`- **${f.id}** · ${f.severity} · ${osLabel(f)} · ${foundHow(f)} · ${node(f.feature)} · **${state(f)}**${reach(f) === null ? '' : ` · at normal text on a normal phone: ${reachCell(f)}`} — ${cell(f.impact || f.text, Infinity).replace(/\\\|/g, '|')}`,
     ...(f.impact ? [`  - Technical detail: ${cell(f.text, Infinity).replace(/\\\|/g, '|')}`] : []),
     ...(f.status === 'blocked' ? [`  - Blocked: ${cell(f.note || 'no reason recorded', 300).replace(/\\\|/g, '|')} — the cause is outside the app's code, so it cannot be fixed here`] : []),
     ...(f.test && !/Evidence:/.test(f.text) ? [`  - Found by the test \`${f.test}\``] : [])]
@@ -943,7 +956,7 @@ export function auditReportMd(s) {
     `- **Platforms:** ${platLine('ios')}; ${platLine('android')}.`,
     `- **Scope:** ${nodes.length} screens, tabs, dialogs and states in ${Object.keys(s.groups || {}).length} part(s) of the app; ${coverage} (section 8).`,
     `- **Tests:** ${tests.length} automated test cases written for this audit; ${ran.length} run, ${failing.length} failing (section 6).`,
-    `- **Problems in the app:** ${app.length} — **${by('critical').length} critical**, **${by('major').length} major**, ${by('minor').length} minor; ${only.length === 1 ? `all on ${OS_NAME[only[0]]}, the app's only platform` : `${app.filter((f) => osOf(f) === 'ios').length} on iOS only, ${app.filter((f) => osOf(f) === 'android').length} on Android only, ${app.filter((f) => osOf(f) === 'both').length} on both`}${app.some((f) => !osOf(f)) ? `, ${app.filter((f) => !osOf(f)).length} with no platform recorded` : ''}.${sizeOnly.length ? ` Proven by the size tests only, on a platform that did not run: ${sizeOnly.length} — ${sevs(sizeOnly)}.` : ''}${fixStage ? ` After the fix stage: ${app.filter((f) => state(f) === 'fixed').length} fixed, ${app.filter((f) => state(f) === 'fixed, waiting for its device check').length} waiting for a device check, ${app.filter((f) => state(f) === 'open').length} open, ${app.filter((f) => f.status === 'blocked').length} blocked.` : ''}${issues.length + notDefect.length ? ` Test-run notes, not problems in the app: ${issues.length + notDefect.length} (section 9).` : ''}`,
+    `- **Problems in the app:** ${app.length} — **${by('critical').length} critical**, **${by('major').length} major**, ${by('minor').length} minor; ${only.length === 1 ? `all on ${OS_NAME[only[0]]}, the app's only platform` : `${app.filter((f) => osOf(f) === 'ios').length} on iOS only, ${app.filter((f) => osOf(f) === 'android').length} on Android only, ${app.filter((f) => osOf(f) === 'both').length} on both`}${app.some((f) => !osOf(f)) ? `, ${app.filter((f) => !osOf(f)).length} with no platform recorded` : ''}.${sizeOnly.length ? ` Proven by the size tests only, on a platform that did not run: ${sizeOnly.length} — ${sevs(sizeOnly)}.` : ''}${listed.some((f) => reach(f) !== null) ? ` At the normal text size on a normal upright phone: ${listed.filter((f) => reach(f) === true).length} of the ${listed.filter((f) => reach(f) !== null).length} whose size cases are recorded; the rest only with large text, in landscape or on the 320-wide phone (section 3, last column).` : ''}${fixStage ? ` After the fix stage: ${app.filter((f) => state(f) === 'fixed').length} fixed, ${app.filter((f) => state(f) === 'fixed, waiting for its device check').length} waiting for a device check, ${app.filter((f) => state(f) === 'open').length} open, ${app.filter((f) => f.status === 'blocked').length} blocked.` : ''}${issues.length + notDefect.length ? ` Test-run notes, not problems in the app: ${issues.length + notDefect.length} (section 9).` : ''}`,
     '',
     `| Category | Critical | Major | Minor | Total |${sizeOnly.length ? ' Size tests only (platform did not run) |' : ''}`, `|---|---|---|---|---|${sizeOnly.length ? '---|' : ''}`,
     ...CATEGORIES.map(([c]) => { const xs = app.filter((f) => catOf(f) === c); return `| ${c} | ${by('critical', xs).length} | ${by('major', xs).length} | ${by('minor', xs).length} | ${xs.length} |${sizeOnly.length ? ` ${sizeOnly.filter((f) => catOf(f) === c).length} |` : ''}` }),
@@ -958,11 +971,11 @@ export function auditReportMd(s) {
     'A problem found by a widget test (no device) is in the app\'s shared code. It is reported for the platform whose screen it fails on — the iPhone sizes, landscape where only iOS allows it, and text at 3× (iOS only: Android\'s largest is 2×) are iOS; compact 320×568 and Android 411×914 at text up to 2× are Android — and only when the app ran on that platform in this run (section 8 names the rest). "Found by" says whether a device showed it.',
     '',
     '## 3. Problems to fix first (critical and major)',
-    top.length ? '| ID | Severity | Category | Platform | Found by | Screen | What the user sees | Evidence | Status |' : 'None found.',
-    ...(top.length ? ['|---|---|---|---|---|---|---|---|---|', ...top.map(topRow)] : []),
+    top.length ? '| ID | Severity | Category | Platform | Found by | Screen | What the user sees | Evidence | Status | At normal text on a normal phone |' : 'None found.',
+    ...(top.length ? ['|---|---|---|---|---|---|---|---|---|---|', ...top.map(topRow)] : []),
     '',
     '## 4. All problems, by category',
-    ...CATEGORIES.flatMap(([c, what], i) => { const xs = listed.filter((f) => catOf(f) === c).sort((x, y) => ['critical', 'major', 'minor'].indexOf(x.severity) - ['critical', 'major', 'minor'].indexOf(y.severity)); return [`### 4.${i + 1} ${c}`, `_${what}_`, '', ...(xs.length ? xs.flatMap(item) : ['No problem found.']), ''] }),
+    ...CATEGORIES.flatMap(([c, what], i) => { const xs = listed.filter((f) => catOf(f) === c).sort((x, y) => ['critical', 'major', 'minor'].indexOf(x.severity) - ['critical', 'major', 'minor'].indexOf(y.severity)); return [`### 4.${i + 1} ${c}`, `_${what}_`, '', ...(xs.length ? xs.flatMap(item) : [noPhone ? 'No problem found by the size tests. Nothing here was tested on a device — section 8 says why.' : 'No problem found.']), ''] }),
     '## 5. Coverage by part of the app',
     '| Part of the app | Screens/states | Seen on a device | Problems not fixed | Blocked screens |', '|---|---|---|---|---|',
     ...parts,
@@ -1315,11 +1328,16 @@ export function freeMB() {
   }
   return Math.round(os.freemem() / 1048576)
 }
-// One rule for every device and every parallel agent: 1 GB always stays free for the system and the user; the rest may be
-// used. How many fit = (available − 1 GB − what runs beside them) ÷ what one costs. A device is never started into the
-// reserve; an agent without a device (a test writer, a fixer) always runs one at a time at least, because the run cannot
-// do its work without its tests — when even one does not fit, the run says so in its log and the report.
-export const RESERVE_MB = 1024
+// One rule for every device and every parallel agent: a reserve always stays free for the system and the user; the rest may
+// be used. How many fit = (available − the reserve − what runs beside them) ÷ what one costs. A device is never started
+// into the reserve; an agent without a device (a test writer, a fixer) always runs one at a time at least, because the run
+// cannot do its work without its tests — when even one does not fit, the run says so in its log and the report.
+// The reserve is 1 GB on Linux and Windows, none on macOS (the user's choice, 2026-10-14): an 8 GB Mac had 2853 MB
+// available and a simulator with its test run takes 2400 MB, so the 1 GB kept every iPhone test off it. macOS compresses
+// and swaps memory under pressure, so a Mac at its limit slows down instead of stopping a process.
+export const reserveFor = (platform) => (platform === 'darwin' ? 0 : 1024)
+export const RESERVE_MB = reserveFor(process.platform)
+const keptFree = () => (RESERVE_MB ? ` + ${RESERVE_MB} MB always kept free` : '')
 export const EMU_RAM_MB = 2048 // the emulator's guest memory (emulatorFlags)
 const heapMB = (flag) => +String(flag).match(/^-Xmx(\d+)m$/)[1]
 // Estimates, MB (not measured): a booted simulator; the emulator's process beyond its guest memory; what a device test
@@ -1443,7 +1461,7 @@ const samePath = (x, y) => Boolean(x && y) && canon(x) === canon(y)
 // its own Gradle/Kotlin daemons — and measures free memory before and after. Only while this run holds the shared device
 // lock (the lock names this folder, or was taken by this same Claude Code session — device-reset may run in a worktree):
 // the devices are shared with other projects' runs. --gradle-only: the daemons, not the devices (after a build, with the
-// emulator up). --for <kind>: fails unless one of that kind fits with 1 GB still free, and the caller then does not boot it.
+// emulator up). --for <kind>: fails unless one of that kind fits with the reserve still free, and the caller then does not boot it.
 // ponytail: a second app's run building with the same caps at that very moment loses that build (its build step retries once)
 function makeRoom(a) {
   const o = optOf(a), sdk = o('--sdk') || findTools().androidSdk
@@ -1456,7 +1474,7 @@ function makeRoom(a) {
   if (mine && process.env.APP_FACTORY_NO_DEVICES !== '1') lines.push(`this run's Gradle/Kotlin daemons stopped: ${stopOwnDaemons()}`)
   const kind = o('--for'), after = freeMB()
   const text = `${lines.length ? lines.join('; ') : 'nothing of the plugin was running'}; available memory ${before} → ${after} MB (measured)`
-  if (kind && after < needFor(kind)) throw new Error(`NOT ENOUGH MEMORY: ${text}; ${needFor(kind)} MB needed: ${cost(kind).basis} + ${RESERVE_MB} MB always kept free — do not start the device; record it with untested and go on without it`)
+  if (kind && after < needFor(kind)) throw new Error(`NOT ENOUGH MEMORY: ${text}; ${needFor(kind)} MB needed: ${cost(kind).basis}${keptFree()}; this computer has ${Math.round(os.totalmem() / 1048576)} MB in all — ${needFor(kind) - after} MB more must be free (close other apps) to run it — do not start the device; record it with untested and go on without it`)
   return text
 }
 // The guest's CPU busy share between two /proc/stat "cpu" lines (user nice system idle iowait irq softirq steal): steal
@@ -1518,7 +1536,7 @@ export function bootEmulator(sdk, avd, extra = []) {
 }
 // emulator <af-…> --root <project> [--sdk <dir>] [--for emulator] — the one way a run starts the Android emulator. One
 // already running is used as it is; otherwise room is made (make-room --for android-runner: NOT ENOUGH MEMORY unless the
-// emulator and a build beside it fit with 1 GB kept free — --for emulator: the emulator alone, when nothing is built beside
+// emulator and a build beside it fit with the reserve kept free — --for emulator: the emulator alone, when nothing is built beside
 // it), 6 GB of disk checked, it is started and booted. Either way it is settled before the serial is returned.
 function emulatorCmd(a) {
   const o = optOf(a), avd = a[0], sdk = o('--sdk') || findTools().androidSdk, count = Number(o('--count') || 1)
@@ -1550,7 +1568,7 @@ function emulatorCmd(a) {
   }
   for (const x of serials) settled[x] ||= settle(adb, x)
   // emulators already running from an earlier step are used for test runs only as far as a build fits beside each
-  if (buildMB && serials.length > 1) { const fitB = Math.max(1, Math.floor((freeMB() - RESERVE_MB) / buildMB)); if (fitB < serials.length) { stoppedAt = `memory: ${freeMB()} MB available, a test build beside each takes ${buildMB} MB (1 GB kept free) — ${fitB} used for test runs`; serials.splice(fitB) } }
+  if (buildMB && serials.length > 1) { const fitB = Math.max(1, Math.floor((freeMB() - RESERVE_MB) / buildMB)); if (fitB < serials.length) { stoppedAt = `memory: ${freeMB()} MB available, a test build beside each takes ${buildMB} MB (${RESERVE_MB} MB kept free) — ${fitB} used for test runs`; serials.splice(fitB) } }
   return JSON.stringify({ serial: serials[0], serials, avd, started: started.length > 0, ...(made.length ? { made } : {}), ...(started[0] ? { bootSeconds: started[0].bootSeconds } : {}), boots: started, settle: settled[serials[0]], settled, renderer: renderer(adb, serials[0]), ...(count > 1 ? { count: `${serials.length} of ${count}: ${stoppedAt}` } : {}) })
 }
 // Emulators side by side are AVDs of their own — <avd>, <avd>-2, <avd>-3 — made from the same system image and device as
@@ -1568,12 +1586,12 @@ export function ensureInstanceAvd(sdk, base, name) {
   if (avdImageOf(avdConfig(name)) !== img) throw new Error(`${name} could not be made from ${img} with avdmanager — the other emulators go on without it`)
   return `${name}: made from ${img} (${device})`
 }
-// Why no more instance is started ('' = start one): enough already, or one more does not fit — its memory (with 1 GB kept
-// free, measured with the others running) or the CPU (EMU_HOST_CORES cores each) or the disk (6 GB)
+// Why no more instance is started ('' = start one): enough already, or one more does not fit — its memory (with the reserve
+// kept free, measured with the others running) or the CPU (EMU_HOST_CORES cores each) or the disk (6 GB)
 export function moreEmulators({ want, running, freeMB: free, needMB, cores, diskGb }) {
   if (running >= want) return 'as many as asked for'
   if (running >= Math.max(1, Math.floor(cores / EMU_HOST_CORES))) return `CPU: ${cores} cores, ${EMU_HOST_CORES} for each emulator`
-  if (free < needMB) return `memory: ${free} MB available, ${needMB} MB needed for one more (1 GB always kept free)`
+  if (free < needMB) return `memory: ${free} MB available, ${needMB} MB needed for one more (${RESERVE_MB} MB always kept free)`
   if (diskGb < 6) return `disk: ${diskGb} GB free, 6 GB needed`
   return ''
 }
@@ -2277,6 +2295,13 @@ function selftest() {
   assert.equal(osMismatch('both', 'compact 320x568 x2 overflowed by 395 pixels; iPhone SE landscape 667x375 x1 outside'), null)
   assert.equal(osMismatch('ios', 'Premium offer on iPhone SE landscape 667x375, text ×1'), null)
   assert.equal(osMismatch('android', 'Unhandled exception in the device log (emulator-5554), as on an iPhone'), null, 'a device finding names no case: its device decides')
+  // the case and text size each failure names (fits_screen.dart prints "<case> text ×<scale>:"), and which are the default
+  const lab = caseLabels('N3 fails on:\niPhone SE 375x667 text ×3: overflow or layout error\ncompact 320x568 text ×2: InkWell is outside the screen\nAndroid 411x914 text ×1: "Save" is cut off')
+  assert.deepEqual(lab, ['iPhone SE 375x667 text ×3', 'compact 320x568 text ×2', 'Android 411x914 text ×1'])
+  assert.equal(atNormal(lab), true); assert.equal(atNormal(lab.slice(0, 2)), false, 'large text and the 320-wide phone are not the normal size')
+  assert.equal(atNormal(['iPhone SE landscape 667x375 text ×1']), false, 'landscape is not an upright phone')
+  { const ev = (o) => JSON.stringify(o), rep2 = parseJsonReport([ev({ type: 'testStart', test: { id: 1, name: 'N3 fits every size', suiteID: 0, line: 3, url: 'file:///p/test/app_auditor_and_tester/x_responsive_test.dart' } }), ev({ type: 'print', testID: 1, message: 'compact 320x568 text ×2: overflow or layout error' }), ev({ type: 'testDone', testID: 1, result: 'failure', hidden: false })].join('\n'), '/p')
+    assert.deepEqual(rep2[0].fails, ['compact 320x568 text ×2'], 'a failed test keeps the cases it failed on') }
   // template names match whole names only: "fits ${x}" is not "N5 Delete item? fits every size"
   assert.equal(nameRx('fits ${c.name}').test('N5 Delete item? fits every size'), false)
   assert.equal(nameRx('N3 fits ${c.name}').test('N3 fits iPhone SE 375x667'), true)
@@ -2440,7 +2465,7 @@ function selftest() {
         tests: { T1: { id: 'T1', name: 'N1 Home fits every size', file: F, line: 3, kind: 'size matrix (widget)', nodes: ['N1'], results: fail('N1 Home fits every size') }, T2: { id: 'T2', name: 'N2 Cart fits every size', file: F, line: 9, kind: 'size matrix (widget)', nodes: ['N2'], results: fail('N2 Cart fits every size') }, T3: { id: 'T3', name: 'N3 Player fits every size', file: F, line: 15, kind: 'size matrix (widget)', nodes: ['N3'], skip: true, results: {} } },
         findings: [{ id: 'X1', feature: '-', severity: 'critical', kind: 'crash', os: 'ios', impact: 'the app cannot be built for iOS', text: 'the app does not build for iOS: Podfile line 37', status: 'open' },
           { id: 'X2', feature: 'N1', severity: 'critical', kind: 'crash', os: 'both', impact: 'Home shows an error box after a first launch offline', text: 'GetX error', test: 'N1 Home fits every size', status: 'open' },
-          { id: 'X3', feature: 'N1', severity: 'major', kind: 'layout', os: 'ios', impact: 'the title runs off the screen', text: 'the shared header of N1 and N2 overflows on iPhone SE 375x667 text x3', test: 'N1 Home fits every size', status: 'open' },
+          { id: 'X3', feature: 'N1', severity: 'major', kind: 'layout', os: 'ios', impact: 'the title runs off the screen', text: 'the shared header of N1 and N2: iPhone SE 375x667 text ×3: overflow or layout error', test: 'N1 Home fits every size', status: 'open' },
           { id: 'X4', feature: 'N2', severity: 'major', kind: 'navigation', os: 'android', impact: 'back leaves the app', text: 'seen by hand', status: 'open' },
           { id: 'X5', feature: 'N1', severity: 'major', kind: 'layout', os: 'ios', impact: 'the title runs off the screen', text: 'x', test: 'N1 Home fits every size', status: 'resolved', noFix: 'filed again as X3 so it names both tests' }] }
       r = render(st)
@@ -2455,6 +2480,8 @@ function selftest() {
       assert.match(r, /- No screen was opened on a device — nothing ran on one \(above\)\. The size tests ran for 2 of these 3 screens \(section 6\); none ran for Player \(N3\)\./)
       assert.match(r, /- Not checked at all: only a device could check them, and none ran — [^\n]*Player \(N3\)/)
       assert.match(r, /- \*\*X5\*\* — the same problem as X3, closed as a duplicate: filed again as X3/)
+      assert.match(r, /- \*\*X3\*\* · major · [^\n]* · at normal text on a normal phone: no — only at large text/, 'iPhone SE at text ×3 only: not at the normal size')
+      assert.match(r, /### 4\.2 Navigation and user flows\n_[^\n]*_\n\nNo problem found by the size tests\. Nothing here was tested on a device — section 8 says why\./, 'never "No problem found" for what nothing tested')
       // the fix stage fixes what the report lists: the size-test problems, never the one no device could have shown
       fs.writeFileSync(file(), JSON.stringify({ ...JSON.parse(fs.readFileSync(file(), 'utf8')), runinfo: { ...st.runinfo, stage: 'fix' } }))
       const b = run(['brief']); assert.match(b, /- X2 \[critical\]/); assert.match(b, /- X3 \[major\]/); assert.doesNotMatch(b, /- X4 \[/)
@@ -2691,17 +2718,19 @@ function selftest() {
   assert.equal(cost('android-runner').mb, cost('emulator').mb + 2000 + 1500 + 400, 'an Android test run is charged the Gradle and Kotlin caps the plugin itself sets')
   assert.equal(needFor('android-runner'), RESERVE_MB + cost('android-runner').mb); assert.throws(() => cost('tablet'), /no such kind/)
   assert.deepEqual(emulatorFlags('darwin').slice(0, 2), ['-memory', String(EMU_RAM_MB)], 'the emulator\'s memory and its cost come from one number')
-  // the rule: (available − 1 GB) ÷ one
-  assert.equal(RESERVE_MB, 1024); assert.equal(fit(1023, 1200, 3), 0); assert.equal(fit(3424, 1200, 3), 2); assert.equal(fit(99999, 1200, 3), 3); assert.equal(fit(5000, 1200, 99), 3)
+  // the rule: (available − the reserve) ÷ one
+  assert.equal(reserveFor('darwin'), 0, 'no reserve on macOS'); assert.equal(reserveFor('linux'), 1024); assert.equal(reserveFor('win32'), 1024); assert.equal(RESERVE_MB, reserveFor(process.platform))
+  assert.equal(fit(RESERVE_MB + 1199, 1200, 3), 0); assert.equal(fit(RESERVE_MB + 2400, 1200, 3), 2); assert.equal(fit(99999, 1200, 3), 3); assert.equal(fit(RESERVE_MB + 3600, 1200, 99), 3)
+  if (MAC) assert.equal(fit(2853, 2400, 3), 1, 'the audited 8 GB Mac (2853 MB available) fits one simulator with its test run')
   // capacity reports the figures it decided from, and its count is that rule applied to them
   { const c = JSON.parse(run(['capacity', 'ios-runner', '--max', '3', '--beside', 'writer'])); assert.equal(c.count, fit(c.availableMB - c.besideMB, c.eachMB, 3)); assert.equal(c.besideMB, cost('writer').mb) }
   // decided from fixed figures, so it is a test on any computer: 10000 MB available
-  assert.equal(capacityFor('writer', 10000).count, 7, '(10000 − 1024) ÷ 1200')
+  assert.equal(capacityFor('writer', RESERVE_MB + 8400).count, 7, '(available − the reserve) ÷ 1200')
   assert.equal(capacityFor('writer', 10000, 2).count, 2, '--max caps it')
   assert.equal(capacityFor('ios-runner', 10000, 3).count, 3); assert.equal(capacityFor('ios-runner', 10000, 3, ['writer']).count, 3)
-  assert.equal(capacityFor('ios-runner', 6000, 3).count, 2); assert.equal(capacityFor('ios-runner', 6000, 3, ['writer']).count, 1, 'the probes beside take one iPhone\'s room')
-  assert.equal(capacityFor('ios-runner', 3424, 3).count, 1); assert.equal(capacityFor('ios-runner', 3423, 3).count, 0, 'one MB short of one: none — never into the reserve')
-  assert.equal(capacityFor('android-runner', 7483).count, 0); assert.equal(capacityFor('android-runner', 7484).count, 1, 'the emulator + a build at the caps + the reserve')
+  assert.equal(capacityFor('ios-runner', RESERVE_MB + 4976, 3).count, 2); assert.equal(capacityFor('ios-runner', RESERVE_MB + 4976, 3, ['writer']).count, 1, 'the probes beside take one iPhone\'s room')
+  assert.equal(capacityFor('ios-runner', RESERVE_MB + 2400, 3).count, 1); assert.equal(capacityFor('ios-runner', RESERVE_MB + 2399, 3).count, 0, 'one MB short of one: none — never into the reserve')
+  assert.equal(capacityFor('android-runner', RESERVE_MB + 6459).count, 0); assert.equal(capacityFor('android-runner', RESERVE_MB + 6460).count, 1, 'the emulator + a build at the caps + the reserve')
   assert.throws(() => capacityFor('writer', 10000, 1.5), /--max must be a whole number/)
   assert.throws(() => run(['capacity', 'writer', '--max', 'abc']), /--max must be a whole number, got "abc"/); assert.throws(() => run(['capacity', 'writer', '--max', '-1']), /--max must be a whole number/)
   // a device's footprint: its own process tree, read from each process's own memory
@@ -2825,7 +2854,7 @@ function selftest() {
   assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).count, 5)
   assert.equal(capacityFor('writer', 64000, 99, [], { cores: 4, emulators: 1 }).count, 1)
   assert.equal(capacityFor('writer', 64000, 99, [], { cores: 2, emulators: 1 }).count, 1, 'at least one')
-  assert.equal(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 0 }).count, 52, 'no emulator: memory decides')
+  assert.equal(capacityFor('writer', RESERVE_MB + 62400, 99, [], { cores: 8, emulators: 0 }).count, 52, 'no emulator: memory decides')
   assert.equal(capacityFor('writer', 3500, 99, [], { cores: 32, emulators: 1 }).count, 2, 'memory still caps it')
   assert.match(capacityFor('writer', 64000, 99, [], { cores: 8, emulators: 1 }).coresBasis, /8 cores − 3 for each of 1 running emulator\(s\) = 5/)
   assert.equal(runningEmulators([{ exe: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64', cmd: '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 -avd af-standard -memory 2048' }, { exe: 'C:\\sdk\\emulator\\qemu\\windows-x86_64\\qemu-system-x86_64.exe', cmd: 'qemu-system-x86_64.exe -avd af-standard' }, { exe: '/sdk/emulator/qemu/qemu-system-aarch64', cmd: 'qemu-system-aarch64 -avd Pixel_8' }, { exe: '/usr/bin/vim', cmd: 'vim -avd af-x' }]), 2, 'only the plugin\'s af-… emulators')
