@@ -21,6 +21,10 @@ const phoneCases = [
   ScreenCase('Android 411x914', Size(411, 914), 24, 48, android: true), // three-button navigation bar
   ScreenCase('iPhone 17 Pro Max 440x956', Size(440, 956), 62, 34),
 ];
+// The text sizes a phone of this case has: ×3 is iOS's accessibility range only — Android's largest font size is 2.0
+// (200%), so an Android case stops at ×2 (responsive skill R0).
+List<double> textScales(ScreenCase c) => c.android ? const [1, 2] : const [1, 2, 3];
+
 // Only when the app declares landscape (Info.plist UISupportedInterfaceOrientations, AndroidManifest screenOrientation,
 // no SystemChrome portrait lock): compact height (< 480) — Material window size classes.
 const landscapeCases = [
