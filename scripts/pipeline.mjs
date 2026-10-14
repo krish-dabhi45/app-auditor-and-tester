@@ -641,7 +641,8 @@ export function treeMd(s) {
 // test that ran, with its full name (groups included), the file and line it is defined at, and how it ended — so a
 // result is matched to its test case by file and line, never by guessing from a printed name.
 const TEST_DIRS = ['test/app_auditor_and_tester', 'integration_test/app_auditor_and_tester']
-const kindOf = (f) => (f.startsWith('integration_test/') ? 'device flow' : /\/fix_X\d+_test\.dart$/.test(f) ? 'fix reproduction (widget)' : /_responsive_test\.dart$/.test(f) ? 'size matrix (widget)' : 'widget')
+// a size matrix is a "… fits …" test in a responsive file; another test there (search filters, keeps the icon) is a widget test
+const kindOf = (f, name = '') => (f.startsWith('integration_test/') ? 'device flow' : /\/fix_X\d+_test\.dart$/.test(f) ? 'fix reproduction (widget)' : /_responsive_test\.dart$/.test(f) && /\bfits\b/.test(name) ? 'size matrix (widget)' : 'widget')
 // A Dart string expression as written: one or more adjacent literals ('a' "b" r'c'), escapes resolved; $x stays as written.
 const STR = /(?:r?'(?:\\.|[^'\\\n])*'|r?"(?:\\.|[^"\\\n])*"|\s+)+/y
 const unquote = (lit) => [...lit.matchAll(/(r?)(['"])((?:\\.|(?!\2)[^\\\n])*)\2/g)].map(([, raw, , body]) => (raw ? body : body.replace(/\\(.)/g, '$1'))).join('')
@@ -655,7 +656,7 @@ export function scanTests(files) {
       if (!lit || !/['"]/.test(lit[0])) return
       const until = k + 1 < calls.length ? calls[k + 1].index : text.length
       const name = unquote(lit[0])
-      out.push({ name, file: f, line: text.slice(0, m.index).split('\n').length, kind: kindOf(f), nodes: [...acIds(name)], skip: /\bskip\s*:\s*(?:true|['"])/.test(text.slice(m.index, until)) })
+      out.push({ name, file: f, line: text.slice(0, m.index).split('\n').length, kind: kindOf(f, name), nodes: [...acIds(name)], skip: /\bskip\s*:\s*(?:true|['"])/.test(text.slice(m.index, until)) })
     })
   }
   return out
@@ -663,9 +664,14 @@ export function scanTests(files) {
 const testFiles = (root) => TEST_DIRS.filter((d) => fs.existsSync(path.join(root, d))).flatMap((d) => walk(path.join(root, d)).filter((f) => f.endsWith('_test.dart')).map((f) => `${d}/${f}`))
 // a name with $x or ${…} stands for every value: the whole name must match, nothing before or after it
 const nameRx = (tmpl) => new RegExp(`^${tmpl.split(/\$\{[^}]*\}|\$[A-Za-z_]\w*/).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.+')}$`)
-function register(s, t) {
-  const tests = (s.tests ||= {})
-  const old = Object.values(tests).find((x) => x.file === t.file && x.line === t.line)
+// A test case is its file and its name; the line only tells apart two tests of one name. An edit that moves tests
+// never hands a test's results to the test that now sits on its old line (an audit showed a skipped N6 test failing
+// with N7's results, and N7's test "not run"). [found] = the whole scan: a test is moved to a new line only when no
+// test of its name is still on its old one.
+function register(s, t, found) {
+  const tests = (s.tests ||= {}), same = (x) => x.file === t.file && x.name === t.name
+  const stays = (x) => found.some((f) => f.file === x.file && f.name === x.name && f.line === x.line)
+  const old = Object.values(tests).find((x) => same(x) && x.line === t.line) || (found && Object.values(tests).find((x) => same(x) && !stays(x)))
   if (old) { Object.assign(old, t); delete old.gone; return [old, false] }
   const id = `T${Math.max(0, ...Object.keys(tests).map(nodeNum)) + 1}`
   return [(tests[id] = { id, ...t, created: now(), results: {} }), true]
@@ -674,11 +680,11 @@ function testcasesCmd(s, root) {
   const files = testFiles(root).map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')])
   const found = scanTests(files)
   let added = 0
-  for (const t of found) if (register(s, t)[1]) added++
-  for (const x of Object.values(s.tests || {})) if (!x.fromRun && !found.some((t) => t.file === x.file && t.line === x.line)) x.gone = true
+  for (const t of found) if (register(s, t, found)[1]) added++
+  for (const x of Object.values(s.tests || {})) if (!x.fromRun && !found.some((t) => t.file === x.file && t.line === x.line && t.name === x.name)) x.gone = true
   save(s)
-  const live = Object.values(s.tests || {}).filter((x) => !x.gone)
-  return `test cases: ${live.length} (${added} new) — ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${live.filter((x) => x.kind === k).length}`).join(', ')}${live.some((x) => x.skip) ? `; skipped in the source (device-only): ${live.filter((x) => x.skip).length}` : ''}`
+  const live = Object.values(s.tests || {}).filter((x) => !x.gone), orphan = unexplained(s, live)
+  return `test cases: ${live.length} (${added} new) — ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${live.filter((x) => x.kind === k).length}`).join(', ')}${live.some((x) => x.skip) ? `; skipped in the source (device-only): ${live.filter((x) => x.skip).length}` : ''}${orphan.length ? `; FAILING WITH NO FINDING THAT NAMES THEM (fix the test, or file the problem with --test): ${orphan.map((t) => `${t.id} ${t.name}`).join('; ')}` : ''}`
 }
 // One JSON report → each test that ran: { name, file, line, status }. A test file that did not load (a compile error)
 // → { file, status: 'did not load' }; a test that started but never ended (the run was stopped) → 'not finished'.
@@ -719,7 +725,7 @@ function resultsCmd(s, a) {
     if (!TEST_DIRS.some((d) => r.file.startsWith(`${d}/`))) continue // the app's own tests: not this plugin's test cases
     let t = Object.values(s.tests || {}).find((x) => !x.gone && x.file === r.file && x.line === r.line)
     // a test defined through a helper the scan cannot see: the run is the evidence that it exists
-    if (!t) t = register(s, { name: r.name, file: r.file, line: r.line, kind: kindOf(r.file), nodes: [...acIds(r.name)], skip: false, fromRun: true })[0]
+    if (!t) t = register(s, { name: r.name, file: r.file, line: r.line, kind: kindOf(r.file, r.name), nodes: [...acIds(r.name)], skip: false, fromRun: true })[0]
     set(t, r.name, r.status)
   }
   save(s)
@@ -733,6 +739,8 @@ export function regressions(before, after) {
   return before.filter((r) => r.name && r.status === 'passed' && now0.get(key(r)) !== 'passed' && now0.get(key(r)) !== 'skipped').map((r) => `${key(r)} — ${now0.get(key(r)) || 'did not run'}`)
 }
 // the test case a finding's --test names: the name it printed, as recorded from a run, else the source name or its template
+// failing tests no finding names with --test: neither the app's problem filed nor the test fixed (SKILL section 3)
+const unexplained = (s, tests) => tests.filter((t) => Object.values(t.results || {}).some((r) => r.status === 'failed') && !(s.findings || []).some((f) => testOf(tests, f.test) === t))
 const testOf = (tests, name) => name && (tests.find((t) => Object.values(t.results || {}).some((r) => name in r.runs)) || tests.find((t) => t.name === name) || tests.find((t) => nameRx(t.name).test(name)))
 // The document the user reads: every test case with its results, and every finding with what found it, its cause, its fix
 // and the proof — rendered from the records, so nothing in it is written by hand.
@@ -776,7 +784,8 @@ export function testcasesMd(s) {
 // platform) with the platform it happens on. Test-setup gaps (no Xcode, too little memory) are "not tested", never
 // problems; a platform the app has no project for is "not applicable", never tested and never a problem.
 const KIND_NAMES = { layout: 'Screen layout on some phone sizes', text: 'Text at large text sizes', keyboard: 'The keyboard covers what is typed', 'tap-target': 'Buttons that overlap or are too small', crash: 'Crashes and errors', navigation: 'Getting to and back from screens', data: 'Data kept or lost', backend: 'Server and API calls', platform: 'Different on iOS and Android', permission: 'A permission the user refused', appearance: 'Dark mode', offline: 'No internet connection', hang: 'The app stops responding', test: 'The test run itself', other: 'Other' }
-const SEV_MEANING = { critical: 'the app crashes, loses the user\'s data, shows wrong data, or does not start', major: 'something the user can see or cannot do: a screen they cannot reach, content hidden, cut off or overlapping, a broken flow', minor: 'invisible to most users, a small tap target, or a suggestion' }
+// the same lines as rule E6 (skills/app-test/SKILL.md) that the agents rate by — never a looser wording of it
+const SEV_MEANING = { critical: 'the app crashes, shows an error screen or throws an error it does not handle, loses the user\'s data, shows data that contradicts itself, or does not build or start', major: 'a screen the user cannot reach or leave, typed data lost, stuck with no connection or a refused permission, content cut off, overlapping, unreadable or under a system bar or the keyboard, or a Flutter error in the device log', minor: 'a tap target under the platform minimum, or a suggestion (PROPOSAL)' }
 // every app-problem kind is in exactly one category; 'test' (the test run itself) is never an app problem
 export const CATEGORIES = [
   ['UI and layout', 'How screens look and fit on every phone size: content cut off, overlapping or hidden, text at large sizes, the keyboard covering a field, buttons too small or overlapping, dark mode.', ['layout', 'text', 'keyboard', 'tap-target', 'appearance']],
@@ -810,17 +819,24 @@ export function auditReportMd(s) {
   const onOs = (f, k) => osOf(f) === k || osOf(f) === 'both'
   // one line in a table cell: no line break, no bare pipe, never a whole log
   const cell = (x, n = 300) => cap(String(x).replace(/\s*\r?\n\s*/g, ' '), n).replace(/\|/g, '\\|')
-  const evidence = (f) => { const e = (f.text.match(/Evidence:\s*([^]*?)(?:$|\s+(?:Expected|Observed|Steps):)/) || [])[1]; return cell(e || (f.test ? `test \`${f.test}\`` : '—'), 200) }
+  const evidence = (f) => { const e = (f.text.match(/Evidence:\s*([^]*?)(?:$|\s+(?:Expected|Observed|Steps):)/) || [])[1]; return cell(e || (f.test ? `test \`${f.test}\`` : '—'), Infinity) }
+  // how the problem was found: on a device (by hand or a device test), or by a widget test that needs no device
+  const foundHow = (f) => { const t = testOf(tests, f.test); return !f.test ? 'by hand on a device' : !t ? `test \`${f.test}\`` : t.kind === 'device flow' ? `device test ${t.id}` : `widget test ${t.id}, no device` }
   const catOf = (f) => (CATEGORIES.find(([, , ks]) => ks.includes(f.kind)) || CATEGORIES.at(-1))[0]
   const tests = Object.values(s.tests || {}).filter((t) => !t.gone).sort((x, y) => nodeNum(x.id) - nodeNum(y.id)), ran = tests.filter((t) => Object.keys(t.results || {}).length)
   const failing = ran.filter((t) => Object.values(t.results).some((r) => r.status === 'failed'))
   const blocked = s.features.filter((f) => f.status === 'blocked'), seen = nodes.filter((n) => n.seen), missed = nodes.filter((n) => n.missed)
-  const deviceOnly = tests.filter((t) => t.skip)
+  // every node not seen on a device is in exactly one of: not reached, blocked, not opened by an explorer (they add up)
+  const isBlocked = (n) => blocked.some((b) => b.id === n.id), unseenN = nodes.filter((n) => !n.seen)
+  const notReached = unseenN.filter((n) => n.missed && !isBlocked(n)), blockedN = unseenN.filter(isBlocked), notOpened = unseenN.filter((n) => !n.missed && !isBlocked(n))
+  const coverage = `${seen.length} of ${nodes.length} opened on a device${unseenN.length ? ` — of the other ${unseenN.length}: ${[[notReached, 'could not be reached'], [blockedN, 'blocked'], [notOpened, 'not opened by an explorer']].filter(([x]) => x.length).map(([x, w]) => `${x.length} ${w}`).join(', ')}` : ''}`
+  const deviceOnly = tests.filter((t) => t.skip), orphanT = unexplained(s, tests)
   const top = [...by('critical'), ...by('major')]
   const openTop = top.filter(unfixed)
-  const topRow = (f) => `| ${f.id} | ${f.severity} | ${catOf(f)} | ${osLabel(f)} | ${node(f.feature)} | ${cell(f.impact || f.text, 200)} | ${evidence(f)} | ${state(f)} |`
-  const item = (f) => [`- **${f.id}** · ${f.severity} · ${osLabel(f)} · ${node(f.feature)} · **${state(f)}** — ${cell(f.impact || f.text, 300).replace(/\\\|/g, '|')}`,
-    ...(f.impact ? [`  - Technical detail: ${cell(f.text, 600).replace(/\\\|/g, '|')}`] : []),
+  // nothing in the report is cut short: section 4 is where a problem's whole record is
+  const topRow = (f) => `| ${f.id} | ${f.severity} | ${catOf(f)} | ${osLabel(f)} | ${cell(foundHow(f))} | ${node(f.feature)} | ${cell(f.impact || f.text, Infinity)} | ${evidence(f)} | ${state(f)} |`
+  const item = (f) => [`- **${f.id}** · ${f.severity} · ${osLabel(f)} · ${foundHow(f)} · ${node(f.feature)} · **${state(f)}** — ${cell(f.impact || f.text, Infinity).replace(/\\\|/g, '|')}`,
+    ...(f.impact ? [`  - Technical detail: ${cell(f.text, Infinity).replace(/\\\|/g, '|')}`] : []),
     ...(f.status === 'blocked' ? [`  - Blocked: ${cell(f.note || 'no reason recorded', 300).replace(/\\\|/g, '|')} — the cause is outside the app's code, so it cannot be fixed here`] : []),
     ...(f.test && !/Evidence:/.test(f.text) ? [`  - Found by the test \`${f.test}\``] : [])]
   // one row per part of the app (the branches its screens are split into): mapped, seen on a device, open problems, blocked
@@ -829,7 +845,7 @@ export function auditReportMd(s) {
     return `| ${cell(g, 80)} | ${ns.length} | ${ns.filter((n) => n.seen).length} | ${app.filter((f) => ids.includes(f.feature) && unfixed(f)).length} | ${ns.filter((n) => s.features.find((x) => x.id === n.id)?.status === 'blocked').length} |`
   })
   const testCell = (r) => (!r ? '—' : `${{ passed: '✅', failed: '❌', skipped: '⏭', 'not finished': '⏳' }[r.status] || '?'} ${Object.values(r.runs).filter((x) => x === 'passed').length}/${Object.keys(r.runs).length}`)
-  const platLine = (k) => { const p = plat[k]; return !p ? `${OS_NAME[k]} — not recorded yet` : !p.inApp ? `${OS_NAME[k]} — not part of this app (no ${k === 'ios' ? 'ios/ Xcode' : 'android/ Gradle'} project), so not applicable` : tested(k) ? `${OS_NAME[k]} — tested on ${p.devices || 'a device'}` : `${OS_NAME[k]} — in the app, not tested: ${p.note || 'the app did not run on a device'} — no problem is reported for it except its build` }
+  const platLine = (k) => { const p = plat[k]; return !p ? `${OS_NAME[k]} — not recorded yet` : !p.inApp ? `${OS_NAME[k]} — not part of this app (no ${k === 'ios' ? 'ios/ Xcode' : 'android/ Gradle'} project), so not applicable` : tested(k) ? `${OS_NAME[k]} — tested on ${p.devices || 'a device'}` : `${OS_NAME[k]} — in the app, not tested: ${p.note || 'the app did not run on a device'} — no problem is reported for it${all.some((f) => buildFailure(f) && (f.os === k || f.os === 'both')) ? ' except its build (section 3)' : ''}` }
   const platRow = (k) => {
     const p = plat[k], na = p && !p.inApp, n = (sev) => (na || !p ? '—' : app.filter((f) => f.severity === sev && onOs(f, k)).length)
     return `| ${OS_NAME[k]} | ${!p ? '—' : p.inApp ? 'yes' : 'no'} | ${!p ? '—' : na ? 'not applicable' : tested(k) ? 'yes' : 'no'} | ${tested(k) ? cell(p?.devices || 'a device', 200) : '—'} | ${n('critical')} | ${n('major')} | ${n('minor')} | ${cell(p ? (na ? 'the app has no project for this platform' : p.note || '') : '')} |`
@@ -838,6 +854,10 @@ export function auditReportMd(s) {
     ? (!top.length ? '**No critical or major problem was found by the audit**, so none needed fixing (section 10 lists anything else that changed).' : openTop.length ? `**Not finished:** ${openTop.length} critical or major problem${openTop.length === 1 ? ' in the app is' : 's in the app are'} not fixed yet (${openTop.map((f) => f.id).join(', ')}) — section 10 says where each one stands.` : `**Every critical and major problem the audit found is fixed** on the branch \`app-auditor-and-tester\`, each with a test or screenshot that proves it (section 10).`)
     : (openTop.length ? `**Action needed:** ${[['critical', by('critical').filter(unfixed).length], ['major', by('major').filter(unfixed).length]].filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(' and ')} problem${openTop.length === 1 ? '' : 's'} in the app (section 3).` : app.length ? `**No critical or major problem found** in what was tested; ${by('minor').length} minor (section 4).` : only.length && !only.some(tested) ? '**Not tested on a device:** the app did not run on a simulator or emulator in this run, so no problem is reported for it — section 8 says why and lists anything left out.' : '**No problem found** in what was tested — section 8 lists what could not be tested.')
   const issues = all.filter(runIssue)
+  // section 8 says each thing once: a platform the run skipped as a whole needs no agent's line about it, and a screen an
+  // agent's "not tested" line already names needs no line of its own
+  const wholeSkip = (k) => (ri.skipped || []).some((x) => new RegExp(`^${OS_NAME[k]}\\b[^\\n]*(not tested|nothing ran)`).test(x))
+  const told = (id) => (s.untested || []).some((u) => !wholeSkip(u.os) && new RegExp(`\\b${id}\\b`).test(u.reason))
   return [
     `# App audit — ${s.tree?.app || 'app'}`,
     '',
@@ -846,7 +866,7 @@ export function auditReportMd(s) {
     '## 1. Summary',
     `- ${verdict}`,
     `- **Platforms:** ${platLine('ios')}; ${platLine('android')}.`,
-    `- **Scope:** ${nodes.length} screens, tabs, dialogs and states in ${Object.keys(s.groups || {}).length} part(s) of the app; ${seen.length} of ${nodes.length} opened on a device${missed.length ? `, ${missed.length} could not be reached` : ''}${blocked.length ? `, ${blocked.length} could not be tested` : ''} (section 8).`,
+    `- **Scope:** ${nodes.length} screens, tabs, dialogs and states in ${Object.keys(s.groups || {}).length} part(s) of the app; ${coverage} (section 8).`,
     `- **Tests:** ${tests.length} automated test cases written for this audit; ${ran.length} run, ${failing.length} failing (section 6).`,
     `- **Problems in the app:** ${app.length} — **${by('critical').length} critical**, **${by('major').length} major**, ${by('minor').length} minor; ${only.length === 1 ? `all on ${OS_NAME[only[0]]}, the app's only platform` : `${app.filter((f) => osOf(f) === 'ios').length} on iOS only, ${app.filter((f) => osOf(f) === 'android').length} on Android only, ${app.filter((f) => osOf(f) === 'both').length} on both`}${app.some((f) => !osOf(f)) ? `, ${app.filter((f) => !osOf(f)).length} with no platform recorded` : ''}.${fixStage ? ` After the fix stage: ${app.filter((f) => state(f) === 'fixed').length} fixed, ${app.filter((f) => state(f) === 'fixed, waiting for its device check').length} waiting for a device check, ${app.filter((f) => state(f) === 'open').length} open, ${app.filter((f) => f.status === 'blocked').length} blocked.` : ''}${issues.length + notDefect.length ? ` Test-run notes, not problems in the app: ${issues.length + notDefect.length} (section 9).` : ''}`,
     '',
@@ -860,11 +880,11 @@ export function auditReportMd(s) {
     '| Platform | Part of the app | Tested | Devices | Critical | Major | Minor | Note |', '|---|---|---|---|---|---|---|---|',
     platRow('ios'), platRow('android'),
     '',
-    'A problem in the app\'s shared code (most layout problems, found by the size tests that need no device) counts on every platform the app has.',
+    'A problem found by a widget test (no device) is in the app\'s shared code. It is reported for the platform whose screen it fails on — the iPhone sizes, landscape where only iOS allows it, and text at 3× (iOS only: Android\'s largest is 2×) are iOS; compact 320×568 and Android 411×914 at text up to 2× are Android — and only when the app ran on that platform in this run (section 8 names the rest). "Found by" says whether a device showed it.',
     '',
     '## 3. Problems to fix first (critical and major)',
-    top.length ? '| ID | Severity | Category | Platform | Screen | What the user sees | Evidence | Status |' : 'None found.',
-    ...(top.length ? ['|---|---|---|---|---|---|---|---|', ...top.map(topRow)] : []),
+    top.length ? '| ID | Severity | Category | Platform | Found by | Screen | What the user sees | Evidence | Status |' : 'None found.',
+    ...(top.length ? ['|---|---|---|---|---|---|---|---|---|', ...top.map(topRow)] : []),
     '',
     '## 4. All problems, by category',
     ...CATEGORIES.flatMap(([c, what], i) => { const xs = app.filter((f) => catOf(f) === c).sort((x, y) => ['critical', 'major', 'minor'].indexOf(x.severity) - ['critical', 'major', 'minor'].indexOf(y.severity)); return [`### 4.${i + 1} ${c}`, `_${what}_`, '', ...(xs.length ? xs.flatMap(item) : ['No problem found.']), ''] }),
@@ -872,7 +892,7 @@ export function auditReportMd(s) {
     '| Part of the app | Screens/states | Seen on a device | Problems not fixed | Blocked screens |', '|---|---|---|---|---|',
     ...parts,
     '',
-    `${nodes.length} screen/tab/dialog/state node(s) in total; ${seen.length} seen on a device, ${missed.length} not reached, ${blocked.length} blocked (section 8 says why).`,
+    `${nodes.length} screen/tab/dialog/state node(s) in total; ${coverage} (section 8 says why).`,
     '',
     '## 6. Test cases',
     tests.length ? `| ID | Test | Kind | Screens | ${ON_KEYS.join(' | ')} | Problem(s) |` : 'None written.',
@@ -880,6 +900,7 @@ export function auditReportMd(s) {
       ...tests.map((t) => `| ${t.id} | ${cell(t.name)}${t.skip ? ' (device-only)' : ''} | ${t.kind} | ${t.nodes.join(' ') || '—'} | ${ON_KEYS.map((k) => testCell(t.results[k])).join(' | ')} | ${all.filter((f) => testOf(tests, f.test) === t).map((f) => f.id).join(' ') || '—'} |`)] : []),
     '',
     `Test cases by kind: ${['size matrix (widget)', 'device flow', 'fix reproduction (widget)', 'widget'].map((k) => `${k} ${tests.filter((t) => t.kind === k).length}`).join(', ')}. A cell is the result and passed/runs; — means not run on that device.`,
+    ...(orphanT.length ? ['', `**Failing, but no problem names the test** — the run neither filed the app's problem nor fixed the test, so the cause is not known: ${orphanT.map((t) => `${t.id} (${cell(t.name)})`).join(', ')}.`] : []),
     '',
     '## 7. What was tested',
     ...(m.devices ? [`Devices used: ${m.devices}.`, ''] : []),
@@ -888,12 +909,12 @@ export function auditReportMd(s) {
     '## 8. Not tested, and why',
     ...(ri.skipped || []).map((x) => `- ${x}`),
     ...(ri.fixSkipped || []).map((x) => `- Fix stage — ${x}`),
-    ...(s.untested || []).map((u) => `- ${u.os === 'both' ? 'iOS and Android' : OS_NAME[u.os]}: ${u.reason}`),
+    ...(s.untested || []).filter((u) => !wholeSkip(u.os)).map((u) => `- ${u.os === 'both' ? 'iOS and Android' : OS_NAME[u.os]}: ${u.reason}`),
     ...(unverified.length ? [`- ${unverified.length} problem${unverified.length === 1 ? ' was' : 's were'} recorded for a platform the app did not run on in this run, so ${unverified.length === 1 ? 'it is' : 'they are'} not reported — no simulator or emulator showed ${unverified.length === 1 ? 'it' : 'them'}: ${unverified.map((f) => `${f.id} (${{ ios: 'iOS', android: 'Android', both: 'iOS and Android' }[f.os]})`).join(', ')}.`] : []),
-    ...blocked.map((f) => `- ${node(f.id)} — needs ${String(f.blocked).replace(/^needs\s+/i, '')}; the run has no way to get it, so it is not tested.`),
+    ...blocked.filter((f) => !told(f.id)).map((f) => `- ${node(f.id)} — needs ${String(f.blocked).replace(/^needs\s+/i, '')}; the run has no way to get it, so it is not tested.`),
     ...app.filter((f) => f.status === 'blocked').map((f) => `- ${f.id} (${node(f.feature)}) — a problem that cannot be fixed in the app's code: ${cell(f.note || 'no reason recorded', 300).replace(/\\\|/g, '|')}.`),
-    ...missed.filter((n) => !blocked.some((b) => b.id === n.id)).map((n) => `- ${n.title} (${n.id}) — not reached on a device: ${n.missed.why}.`),
-    ...nodes.filter((n) => !n.seen && !n.missed && s.features.find((f) => f.id === n.id)?.status !== 'blocked').map((n) => { const ts = ran.filter((t) => t.nodes.includes(n.id)); return `- ${n.title} (${n.id}) — not opened on a device by an explorer; ${ts.length ? `its tests ran: ${ts.map((t) => t.id).join(', ')}` : 'and none of its tests ran'}.` }),
+    ...missed.filter((n) => !blocked.some((b) => b.id === n.id) && !told(n.id)).map((n) => `- ${n.title} (${n.id}) — not reached on a device: ${n.missed.why}.`),
+    ...notOpened.filter((n) => !told(n.id)).map((n) => { const ts = ran.filter((t) => t.nodes.includes(n.id)); return `- ${n.title} (${n.id}) — not opened on a device by an explorer; ${ts.length ? `its tests ran: ${ts.map((t) => t.id).join(', ')}` : 'and none of its tests ran'}.` }),
     ...(deviceOnly.length ? [`- Checked on the devices only — not in the fast size tests, which cannot start them without a real backend or native SDK: ${[...new Set(deviceOnly.flatMap((t) => t.nodes))].map(node).join(', ')}.`] : []),
     '- Whether the app\'s own rules are right (prices, calculations, business logic) is not judged: the app has no written specification, so only what the app shows to contradict itself, crashes, lost data, broken navigation and layout problems count (rule E1).',
     '- The server and its code are not audited: section 4.3 covers only how the app behaves with its data and its server.',
@@ -2103,7 +2124,7 @@ function selftest() {
   put1('test/app_auditor_and_tester/items_responsive_test.dart', "void main() {\n  for (final c in phoneCases) {\n    testWidgets('N3 Item detail fits ${c.name}', (t) async {});\n  }\n  testWidgets(\"N5 Delete item? fits every size\", (t) async {}, skip: true);\n  testWidgets('N2 shows the user\\'s ' 'list', (t) async {});\n}\n")
   put1('integration_test/app_auditor_and_tester/items_flow_test.dart', "void main() { group('items', () { testWidgets(r'items flow N2 N3 N5', (t) async {}); }); }\n")
   put1('test/app_auditor_and_tester/fits_screen.dart', '// helper, no tests')
-  assert.match(run(['testcases']), /test cases: 4 \(4 new\) — size matrix \(widget\) 3, device flow 1, fix reproduction \(widget\) 0, widget 0; skipped in the source \(device-only\): 1/)
+  assert.match(run(['testcases']), /test cases: 4 \(4 new\) — size matrix \(widget\) 2, device flow 1, fix reproduction \(widget\) 0, widget 1; skipped in the source \(device-only\): 1/)
   const reg = JSON.parse(fs.readFileSync(file(), 'utf8')).tests
   assert.deepEqual(Object.values(reg).map((t) => `${t.id}:${t.line}:${t.name}`), ["T1:3:N3 Item detail fits ${c.name}", 'T2:5:N5 Delete item? fits every size', "T3:6:N2 shows the user's list", 'T4:1:items flow N2 N3 N5'])
   // a JSON report as flutter test --file-reporter json:<file> writes it (structure from a real Flutter 3.38.5 run)
@@ -2128,7 +2149,7 @@ function selftest() {
   run(['finding', 'fixed', tid, '--cause', 'lib/items/detail.dart:52 — a Row of a 200-pt price box and the title, no Expanded', '--change', 'lib/items/detail.dart:52 — the title wrapped in Expanded', '--test', 'N3 Item detail fits iPhone SE 375x667'])
   run(['finding', 'resolve', tid, 'N3 Item detail fits iPhone SE 375x667: failed before the fix, passes now'])
   const tc = () => fs.readFileSync(path.join(pa, '.pipeline/TESTCASES.md'), 'utf8')
-  assert.match(tc(), /Test cases: 4 created \(size matrix 3 · device flow 1 · fix reproduction 0 · other 0\) · run 4 · all passing 2 · failing 1 · not run 0/)
+  assert.match(tc(), /Test cases: 4 created \(size matrix 2 · device flow 1 · fix reproduction 0 · other 1\) · run 4 · all passing 2 · failing 1 · not run 0/)
   assert.match(tc(), /\| T1 \| N3 Item detail fits \$\{c\.name\} \| test\/app_auditor_and_tester\/items_responsive_test\.dart:3 \| size matrix \(widget\) \| N3 \| ❌ 1\/2 \| — \|.*\| X\d+ \|/)
   assert.match(tc(), /\| T2 \| N5 Delete item\? fits every size \(skipped: device-only\) \|[^\n]*\| ⏭ 0\/1 \|/)
   assert.match(tc(), /\| T4 \| items flow N2 N3 N5 \| integration_test\/app_auditor_and_tester\/items_flow_test\.dart:1 \| device flow \| N2 N3 N5 \| — \| ⏳ 0\/1 \|/)
@@ -2143,6 +2164,14 @@ function selftest() {
   fs.writeFileSync(jf, [ev({ type: 'suite', suite: { id: 0, path: W } }), ev({ type: 'testStart', test: { id: 1, name: `loading ${W}`, suiteID: 0, line: null, url: null } }), ev({ type: 'testDone', testID: 1, result: 'error', hidden: false })].join('\n'))
   assert.match(run(['results', jf, '--on', 'widget']), /files that did not load 1/)
   assert.match(tc(), /\| T1 \|[^\n]*\| ❌ 2\/3 \|/)
+  // a test case is its file and name: a skipped N6 test inserted above N7 never takes over N7's results (seen in an audit)
+  { const st = { tests: {} }, n7 = { name: 'N7 Import fits every size', file: 'test/app_auditor_and_tester/h_responsive_test.dart', line: 3, kind: 'size matrix (widget)', nodes: ['N7'], skip: false }
+    register(st, n7, [n7]); st.tests.T1.results = { widget: { status: 'failed', runs: { [n7.name]: 'failed' } } }
+    const n6 = { ...n7, name: 'N6 Video fits every size', nodes: ['N6'], skip: true }, moved = { ...n7, line: 9 }
+    register(st, n6, [n6, moved]); register(st, moved, [n6, moved])
+    assert.equal(st.tests.T1.line, 9, 'N7 moved with its results'); assert.equal(st.tests.T1.results.widget.status, 'failed')
+    assert.equal(st.tests.T2.name, 'N6 Video fits every size'); assert.deepEqual(st.tests.T2.results, {}, 'N6 has no result of its own')
+    assert.equal(kindOf('test/app_auditor_and_tester/h_responsive_test.dart', 'N13 search filters the channels'), 'widget', 'a behaviour test in a responsive file is no size matrix') }
   // template names match whole names only: "fits ${x}" is not "N5 Delete item? fits every size"
   assert.equal(nameRx('fits ${c.name}').test('N5 Delete item? fits every size'), false)
   assert.equal(nameRx('N3 fits ${c.name}').test('N3 fits iPhone SE 375x667'), true)
@@ -2201,7 +2230,7 @@ function selftest() {
   assert.match(ar(), /## 1\. Summary\n- \*\*Action needed:\*\* 1 critical problem in the app \(section 3\)\./, 'the report opens with a verdict; a fixed problem no longer counts as needing action')
   assert.match(ar(), /- \*\*Problems in the app:\*\* 3 — \*\*1 critical\*\*, \*\*2 major\*\*, 0 minor; 1 on iOS only, 1 on Android only, 1 on both\./)
   assert.match(ar(), /\| UI and layout \| 0 \| 2 \| 0 \| 2 \|\n\| Navigation and user flows \| 0 \| 0 \| 0 \| 0 \|\n\| Data, network and backend \| 0 \| 0 \| 0 \| 0 \|\n\| Stability \| 1 \| 0 \| 0 \| 1 \|/, 'every category is listed, also those with no problem')
-  assert.match(ar(), new RegExp(`\\| ${rx} \\| critical \\| Stability \\| Android \\| Items \\(N2\\) \\| the app closes when the user opens the item list offline \\| \\.pipeline/screenshots/offline\\.png \\|`))
+  assert.match(ar(), new RegExp(`\\| ${rx} \\| critical \\| Stability \\| Android \\| by hand on a device \\| Items \\(N2\\) \\| the app closes when the user opens the item list offline \\| \\.pipeline/screenshots/offline\\.png \\|`))
   assert.match(ar(), /### 4\.1 UI and layout\n_How screens look and fit[^\n]*_\n\n- \*\*X\d+\*\* · major · /)
   assert.match(ar(), /### 4\.3 Data, network and backend\n_[^\n]*the server and its code were not audited\._\n\nNo problem found\./, 'an empty category says so, and the backend section says what it does not cover')
   assert.match(ar(), /- \*\*Platforms:\*\* iOS — not recorded yet; Android — not recorded yet\./)
@@ -2227,7 +2256,7 @@ function selftest() {
   assert.match(ar(), /\| Android \| yes \| yes \| Android emulator af-standard \| 1 \| 1 \| 0 \|/, 'on an Android-only app a problem filed for both counts on Android')
   assert.match(ar(), /- 1 problem was recorded for a platform the app did not run on in this run, so it is not reported — no simulator or emulator showed it: X\d+ \(iOS\)\./, 'one filed for iOS, where the app never ran, is left out and named')
   assert.doesNotMatch(ar().split('## 8.')[0], /· iOS · /, 'and appears nowhere among the problems')
-  assert.match(ar(), /- \*\*X1\*\* · major · Android · Item detail \(N3\)/, 'a shared-code problem on an Android-only app is an Android problem')
+  assert.match(ar(), /- \*\*X1\*\* · major · Android · widget test T1, no device · Item detail \(N3\)/, 'a shared-code problem on an Android-only app is an Android problem')
   // the report is self-contained: coverage by part of the app and the full test-case table are in it
   assert.match(ar(), /## 5\. Coverage by part of the app\n\| Part of the app \| Screens\/states \| Seen on a device \| Problems not fixed \| Blocked screens \|\n\|---\|---\|---\|---\|---\|\n\| home \| 1 \| 1 \| 0 \| 0 \|\n\| items \| 4 \| 0 \| 1 \| 0 \|\n\| settings \| 2 \| 0 \| 0 \| 1 \|/)
   assert.match(ar(), /## 6\. Test cases\n\| ID \| Test \| Kind \| Screens \| widget \| ios-se \| ios-17 \| ios-pro-max \| android \| Problem\(s\) \|/)
@@ -2262,8 +2291,8 @@ function selftest() {
       { id: 'X5', feature: 'N2', severity: 'minor', kind: 'layout', os: 'both', text: 'suspect', status: 'resolved', noFix: 'its size test passes on every size' }] })
     assert.match(r, /- \*\*Action needed:\*\* 1 critical and 1 major problems in the app \(section 3\)\./, 'a blocked critical still needs action')
     assert.match(r, /\*\*Problems in the app:\*\* 4 — \*\*1 critical\*\*, \*\*1 major\*\*, 2 minor; 1 on iOS only, 1 on Android only, 1 on both, 1 with no platform recorded\. Test-run notes, not problems in the app: 1 \(section 9\)\./, 'every problem is in the platform split; a not-a-defect is a test-run note')
-    assert.match(r, /\| X1 \| critical \| Data, network and backend \| iOS \| Pay \(N1\) \| paying fails \| — \| blocked \|/, 'the status shows in the audit too')
-    assert.match(r, /\| X3 \| major \| UI and layout \| Android \| Cart \\\| list \(N2\) \| the list runs off \\\| the edge \| line1 line2 \\\| x \| open \|/, 'line breaks and pipes never break a table row')
+    assert.match(r, /\| X1 \| critical \| Data, network and backend \| iOS \| by hand on a device \| Pay \(N1\) \| paying fails \| — \| blocked \|/, 'the status shows in the audit too')
+    assert.match(r, /\| X3 \| major \| UI and layout \| Android \| by hand on a device \| Cart \\\| list \(N2\) \| the list runs off \\\| the edge \| line1 line2 \\\| x \| open \|/, 'line breaks and pipes never break a table row')
     assert.match(r, /  - Blocked: needs a payment sandbox account — the cause is outside the app's code/)
     assert.match(r, /## 8\. Not tested, and why\n[^]*- X1 \(Pay \(N1\)\) — a problem that cannot be fixed in the app's code: needs a payment sandbox account\./)
     assert.match(r, /\| ma\\\|p \| 2 \| 1 \| 4 \| 0 \|/, 'a group name with a pipe stays one cell; problems not fixed = open + blocked, never a not-a-defect')
@@ -2272,7 +2301,7 @@ function selftest() {
     assert.match(r, /- \*\*X5\*\* — reported, then checked and shown not to be a problem: its size test passes on every size/)
     r = render({ tree, groups: {}, runinfo: { stage: 'audit', platforms: { ios: { inApp: true, tested: false }, android: { inApp: false } } }, findings: [{ id: 'X1', feature: 'N1', severity: 'minor', kind: 'layout', os: 'both', text: 'chip', status: 'open' }] })
     assert.match(r, /- \*\*Not tested on a device:\*\* the app did not run on a simulator or emulator in this run, so no problem is reported for it/, 'nothing ran on a device: no problem is claimed')
-    assert.match(r, /iOS — in the app, not tested: the app did not run on a device — no problem is reported for it except its build; Android — not part of this app/, 'a missing note never prints undefined')
+    assert.match(r, /iOS — in the app, not tested: the app did not run on a device — no problem is reported for it; Android — not part of this app/, 'a missing note never prints undefined')
     assert.match(r, /not reported — no simulator or emulator showed it: X1 \(iOS and Android\)\./)
     // the app not building for iOS is why iOS did not run: that problem is reported for iOS all the same
     r = render({ tree, groups: {}, runinfo: { stage: 'audit', platforms: { ios: { inApp: true, tested: false, note: 'the app does not build for iOS (section 3)' }, android: { inApp: true, tested: true } } }, ranOn: { android: {} }, findings: [
@@ -2282,6 +2311,20 @@ function selftest() {
     assert.match(r, /\| X1 \| critical \| [^|]+ \| iOS \|/, 'the build failure stays, for iOS'); assert.match(r, /\| X3 \| major \| [^|]+ \| Android \|/, 'a both-platform problem reads as Android, where it was seen')
     assert.doesNotMatch(r.split('## 8.')[0], /X2/); assert.match(r, /not reported — no simulator or emulator showed it: X2 \(iOS\)\./)
     assert.ok(!/undefined|NaN|\[object Object\]/.test(r))
+    assert.match(r, /iOS — in the app, not tested: the app does not build for iOS \(section 3\) — no problem is reported for it except its build \(section 3\)/, 'the build is named only when it failed')
+    // nothing cut short; the screens add up; section 8 says each thing once; a failing test nobody explained is named
+    const long = `R4 overflow ${'x'.repeat(1200)} END-OF-DETAIL`
+    r = render({ tree: { app: 'Shop', nodes: { ...tree.nodes, N3: { id: 'N3', title: 'Plans', kind: 'screen', parent: 'N1' } } }, groups: {}, features: [{ id: 'N3', status: 'blocked', blocked: 'needs a store account' }],
+      untested: [{ os: 'ios', reason: 'iOS cannot be built on this Linux computer (no Xcode)' }, { os: 'android', reason: 'N2 is iOS-only by the app\'s code' }],
+      runinfo: { stage: 'audit', skipped: ['iOS: not tested on this computer — no Xcode'], platforms: { ios: { inApp: true, tested: false }, android: { inApp: true, tested: true } } }, ranOn: { android: {} },
+      tests: { T1: { id: 'T1', name: 'N1 fits every size', file: 'test/app_auditor_and_tester/a_responsive_test.dart', line: 3, kind: 'size matrix (widget)', nodes: ['N1'], results: { widget: { status: 'failed', runs: { 'N1 fits every size': 'failed' } } } } },
+      findings: [{ id: 'X1', feature: 'N1', severity: 'major', kind: 'layout', os: 'android', impact: 'the total is cut off', text: long, status: 'open' }] })
+    assert.ok(!r.includes('[truncated]') && r.includes('END-OF-DETAIL'), 'no problem is cut short')
+    assert.match(r, /1 of 3 opened on a device — of the other 2: 1 blocked, 1 not opened by an explorer \(section 8\)/)
+    assert.match(r, /- iOS: not tested on this computer — no Xcode\n/); assert.doesNotMatch(r, /iOS cannot be built on this Linux/, 'the platform skip says it once')
+    assert.match(r, /- Android: N2 is iOS-only by the app's code/); assert.doesNotMatch(r, /Cart \\\| list \(N2\) — not opened|Cart \| list \(N2\) — not opened/, 'N2 is told once')
+    assert.match(r, /\*\*Failing, but no problem names the test\*\*[^\n]*T1 \(N1 fits every size\)/)
+    assert.match(r, /\| X1 \| major \| UI and layout \| Android \| by hand on a device \|/)
     r = render({ tree, groups: {}, runinfo: { stage: 'fix' }, findings: [] })
     assert.match(r, /- \*\*No critical or major problem was found by the audit\*\*, so none needed fixing/, 'nothing to fix: never "each with a test that proves it"')
     r = render({ tree, groups: {}, runinfo: { stage: 'fix' }, ranOn: { ios: {}, android: {} }, findings: [{ id: 'X1', feature: 'N1', severity: 'major', kind: 'layout', os: 'both', impact: 'the price is cut off on small phones', text: 'R4', status: 'open', pending: 'pay flow N1', fix: { cause: 'lib/a.dart:3 — fixed width', change: 'lib/a.dart:3 — Expanded', test: 'N1 fits', commit: 'abc1234' } }] })

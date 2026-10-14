@@ -22,6 +22,9 @@ const BR = (n) => Array.from({ length: n }, (_, i) => ({ name: `b${i + 1}`, node
 const SETUP = { ready: true, reason: '', projectDir: '/p/app', iosHost: true, iosProject: true, androidSdk: true, hostOs: 'darwin', bundleId: 'com.x.app', applicationId: 'com.x.app', iosExecutable: 'Runner', baseline: 'analyze 2 issue(s); own tests 5 passed, 0 failed', baselineCommit: 'b0a5e11', iosApp: 'build/ios/iphonesimulator/My App.app', android: true, landscape: false }
 // what `audit check` hands the fix stage
 const FIX_SETUP = { ...SETUP, iosBase: 'IB', androidBase: 'AB', baselineDevices: ['ios-17', 'ios-se', 'ios-pro-max'], branches: BR(2), blocked: [] }
+// the runinfo the audit's closing agent is told to record
+const close0 = (p) => JSON.parse(p.match(/runinfo set <that file>`: (\{.*?\})\n/)[1])
+let ci
 async function sim(name, args, over = {}) {
   const calls = [], logs = [], prompts = {}, active = new Set()
   let maxPar = 0, maxWriters = 0
@@ -171,7 +174,7 @@ check(x.prompts['test A1 Android runner'].includes(lin.slice(lin.indexOf('Androi
 check(/pipeline\.mjs" scenario list android`/.test(x.prompts['senior QA Android']) && /scenario done android <n>/.test(x.prompts['senior QA Android']) && /scenario list ios-se`/.test(Object.entries(x.prompts).filter(([k]) => /^senior QA \d/.test(k)).map(([, v]) => v).join('\n')), 'senior QA continues a stopped attempt: scenarios recorded as done per device, skipped on restart')
 check(/already shows as "seen \(…-ios-17\.png\)"/.test(x.prompts['explore 1']), 'a restarted explorer skips the nodes it already saw on its device')
 check(['senior QA Android', 'senior QA 1', 'explore 1'].every((k) => /wait-app <(serial|udid)> --platform (android|ios) --app /.test(x.prompts[k]) && /Never pause a fixed time \(sleep N, or timeout N with tail -f on \/dev\/null — the guard refuses one of 5 s or more\)/.test(x.prompts[k])), 'after a launch wait-app, never a fixed pause')
-check(/--os names only a platform you ran the app on in this run/.test(x.prompts['senior QA Android']), 'a problem is filed only for a platform the app ran on')
+check(/never move a problem to the platform that ran/.test(x.prompts['senior QA Android']) && /iPhone landscape and text ×3 are ios/.test(x.prompts['senior QA Android']), 'a problem is filed for the platform it happens on; the report leaves out one that did not run')
 check(Object.values(x.prompts).every((v) => !/\$\{/.test(v)), 'no prompt carries an unfilled ${…}')
 
 x = await sim('audit: low memory → one iOS runner; senior QA on the iPhone SE only', undefined, { devices: { ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: 'af-standard' }, ...mem(1) }, 'test setup r1': { base: 'B', shards: [['a_flow_test.dart', 'b_flow_test.dart']], name: '', runTests: true } })
@@ -199,8 +202,15 @@ const qa = [1, 2, 3].map((i) => x.prompts[`senior QA Android ${i}`] || ''), nums
 check(qa.every(Boolean) && qa.every((q, i) => q.includes(`Android emulator ${E3[i]} — already started`)) && JSON.stringify(nums.flat().sort((a, b) => a - b)) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) && together(x, 'senior QA Android 1', 'senior QA Android 3') && qa.every((q) => /never build it again/.test(q) && !/nice -n 10 "[^"]*flutter" build apk/.test(q)), 'senior QA: the 11 scenarios split across the 3 emulators, each once; built once by its setup, never by a tester')
 check(/build apk --debug` once/.test(x.prompts['senior QA Android setup']) && /--for emulator --count 3`/.test(x.prompts['senior QA Android setup']) && /--count 3` — run it/.test(x.prompts['android setup A1']) && !/--for emulator/.test(x.prompts['android setup A1']), 'by-hand work gates on the emulator alone, test runs on an emulator with a build beside it')
 x = await sim('audit: Linux, no emulator could be started → no Android test, said why', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, ...mem(3) },
-  'android setup A1': { base: 'A1', serials: [], shards: [] } })
-check(!x.calls.some((c) => /^test A1 Android runner|^senior QA Android/.test(c)) && x.logs.some((l) => /no Android emulator could be started — Android is not tested/.test(l)), 'no emulator: no Android runner or tester runs, and the log says why')
+  'android setup A1': { base: 'A1', serials: [], shards: [] }, 'senior QA Android setup': { serials: [] } })
+ci = close0(x.prompts['audit report + close'])
+check(!x.calls.some((c) => /^test A1 Android runner|^senior QA Android( \d)?$/.test(c)) && ci.skipped.some((l) => /^Android: the flow tests did not run — no emulator could be started for them/.test(l)) && ci.skipped.some((l) => /^Android: the journeys by hand \(senior QA\) did not run — no emulator could be started for them/.test(l)), 'no emulator: no Android runner or tester runs, and section 8 says why')
+// the audit of a real report: "android setup A1" stopped without a result — the flow tests did not run, nothing said why,
+// and senior QA was skipped with them. Now senior QA still runs and section 8 names what did not.
+x = await sim('audit: Linux, the flow tests\' setup gave no result → senior QA still runs, the report says what did not', undefined, { setup: { ...SETUP, iosHost: false, hostOs: 'linux' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, ...mem(3) },
+  'android setup A1': null })
+ci = close0(x.prompts['audit report + close'])
+check(!x.calls.some((c) => /^test A1 Android runner/.test(c)) && x.calls.some((c) => /^senior QA Android( \d)?$/.test(c)) && ci.skipped.some((l) => /^Android: the flow tests did not run — preparing their run gave no result/.test(l)) && ci.platforms.android.tested === true && ci.platforms.android.note === 'the flow tests did not run (section 8)' && /"devices":"Android emulator af-standard"/.test(x.prompts['audit report + close']), 'a failed flow-test setup: senior QA runs, the devices name the emulator, and the platform note points at a real section 8 line')
 
 x = await sim('audit: explore setup fails → no explorers; no baselines recorded; logged', undefined, { 'explore setup': null })
 show(x); check(!x.calls.some((c) => /^explore \d/.test(c)) && x.calls.includes('write b1') && x.logs.some((l) => /exploring is skipped/.test(l)) && /"baselineDevices":\[\]/.test(x.prompts['audit report + close']), 'the writers still run; exploring is skipped and says why')
@@ -303,9 +313,8 @@ x = await sim('fix: no Android emulator → not done', FIX, { devices: { ios: { 
 show(x); check(x.res.done === false && !x.calls.some((c) => /Android/.test(c)) && x.logs.some((l) => /Android test pass did not run/.test(l)), 'an app with Android is not done without its Android pass')
 
 // ───────────────────────────── platforms: only what the app has; a setup limit is never a problem ─────────────────────────────
-const close0 = (p) => JSON.parse(p.match(/runinfo set <that file>`: (\{.*?\})\n/)[1])
 x = await sim('audit: an Android-only app on a Mac → no iOS step, iOS not applicable, no iOS problem', undefined, { setup: { ...SETUP, iosProject: false, bundleId: '', iosApp: '' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, ...mem(3) } })
-show(x); let ci = close0(x.prompts['audit report + close'])
+show(x); ci = close0(x.prompts['audit report + close'])
 check(!x.calls.some((c) => /iOS runner|^senior QA \d|probes/.test(c)) && x.calls.includes('test A1 Android runner') && /the Android emulator/.test(x.prompts['explore 1']), 'an app with no ios/ project runs everything on Android')
 check(ci.platforms.ios.inApp === false && ci.platforms.ios.tested === false && ci.platforms.ios.note === '' && !ci.skipped.some((s) => /^iOS/.test(s)), 'iOS is recorded as not part of the app — not as untested, and never as a problem')
 check(x.logs.some((l) => /iOS: the app has no iOS project/.test(l)) && !x.logs.some((l) => /did not build for iOS/.test(l)), 'the run says why iOS is absent; no build failure is invented for it')
@@ -332,7 +341,7 @@ show(x); check(x.res.done === true && !x.calls.some((c) => /Android/.test(c)) &&
 
 x = await sim('audit: the Android runner ran no test → Android is not recorded as covered', undefined, { 'test A1 Android runner': { testsRun: 0, passed: 0, failed: 0, testsFixed: [], filed: [], blocked: [], resolved: [], ...st() } })
 ci = close0(x.prompts['audit report + close'])
-check(ci.androidBase === null && ci.iosBase === 'B' && ci.platforms.android.tested === false, 'a device phase that ran nothing leaves no base: the fix stage then runs every Android flow test')
+check(ci.androidBase === null && ci.iosBase === 'B' && ci.platforms.android.note === 'the flow tests did not run (section 8)' && ci.skipped.some((l) => /^Android: the flow tests did not run — runner: 0 tests run/.test(l)), 'a device phase that ran nothing leaves no base: the fix stage then runs every Android flow test; the report says the flow tests did not run')
 x = await sim('fix: the audit left no Android base → every Android flow test runs', FIX, { setup: { ...FIX_SETUP, androidBase: null } })
 check(/name = "" \(every flow test\)/.test(x.prompts['android setup A1']) && !/affected/.test(x.prompts['android setup A1']), 'no earlier Android run to compare with: the first Android round runs all of them')
 
