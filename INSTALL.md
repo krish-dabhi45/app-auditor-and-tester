@@ -42,7 +42,7 @@ In Claude Code, in a **new** chat for that app (a chat opened before `install.sh
 
 This is the **audit**: it builds the app, opens the simulator/emulator (leave it open), tests every screen, and writes `.pipeline/AUDIT_REPORT.md`. It changes nothing in your app's code — its own tests go on a new branch, `app-auditor-and-tester`.
 
-Read the report, then send `continue` in the same chat to start the **fix** stage. Fixes land as commits on that same branch; review and merge it yourself.
+Read the report, then run `/app-auditor-and-tester:fix-app` in the same project to start the **fix** stage. Fixes land as commits on that same branch; review and merge it yourself.
 
 Watch it run: `.pipeline/PROGRESS.md` (current step), `.pipeline/TREE.md` (screens found), `.pipeline/TESTCASES.md` (every test and its result).
 
@@ -50,12 +50,12 @@ Watch it run: `.pipeline/PROGRESS.md` (current step), `.pipeline/TREE.md` (scree
 |---|---|
 | Stop a run, keeping all work | `/app-auditor-and-tester:stop` |
 | Resume a stopped run | `resume the app-auditor-and-tester run` |
-| Start the fix stage (same as `continue`) | `/app-auditor-and-tester:test-app fix` |
+| Start the fix stage (after an audit) | `/app-auditor-and-tester:fix-app` |
 | Change the number of fix rounds (default 3) | `/app-auditor-and-tester:test-app {"maxTestRounds":3}` |
 | Test the tablet/iPad sizes too — **off by default**, even if the project could support one; turn it on only when the team actually builds for tablet/iPad. The fix stage keeps the audit's choice. Only the word `tablets` (or `{"tablets":true}`) turns it on — a sentence such as "this app supports iPad" stays a note, and the run says tablets are off | `/app-auditor-and-tester:test-app tablets` — with a note: `/app-auditor-and-tester:test-app tablets focus on checkout` |
 | Give every agent a note | `/app-auditor-and-tester:test-app focus on the checkout screens` |
 
-Don't say `continue` to resume a stopped run — `continue` starts the fix stage.
+`continue` or `resume` in the chat resumes a stopped run; the fix stage starts only with `/app-auditor-and-tester:fix-app`.
 
 ## Update the plugin
 

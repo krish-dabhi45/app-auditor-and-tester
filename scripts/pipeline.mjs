@@ -28,7 +28,7 @@
 //   affected <baseRef> [--root <dir>] — nodes whose files changed since baseRef (from the branches' files) → the tests to re-run
 //   shard <n> [--root <dir>] — splits integration_test/app_auditor_and_tester/*_flow_test.dart across n runners by size
 //   scope <baseRef>[..<branch>] <glob...> | stray [--root <dir>] — changed files inside the globs; nothing added outside the allowlist
-//   layout-lint [--root <dir>] — layout suspects in lib/ (responsive skill R1, R3, R5, R7, R12), unless marked // layout-ok: <why>
+//   layout-lint [--root <dir>] — layout suspects in lib/ (responsive rules R1, R3, R5, R7, R12), unless marked // layout-ok: <why>
 // Findings (with TREE.md they feed .pipeline/TESTCASES.md: every test case, its results, every finding's cause and fix)
 //   finding add <Nn or -> <critical|major|minor> --kind <kind> --os <ios|android|both> [--impact "<what the user sees>" — required for critical/major] [--test "<the test that found it>"] <text...>
 //   untested <ios|android|both> <reason...> — what this computer or run could not test (no Xcode, memory, an emulator that would not boot): never a finding
@@ -841,7 +841,7 @@ export function testcasesMd(s) {
 // platform) with the platform it happens on. Test-setup gaps (no Xcode, too little memory) are "not tested", never
 // problems; a platform the app has no project for is "not applicable", never tested and never a problem.
 const KIND_NAMES = { layout: 'Screen layout on some phone sizes', text: 'Text at large text sizes', keyboard: 'The keyboard covers what is typed', 'tap-target': 'Buttons that overlap or are too small', crash: 'Crashes and errors', navigation: 'Getting to and back from screens', data: 'Data kept or lost', backend: 'Server and API calls', platform: 'Different on iOS and Android', permission: 'A permission the user refused', appearance: 'Dark mode', offline: 'No internet connection', hang: 'The app stops responding', test: 'The test run itself', other: 'Other' }
-// the same lines as rule E6 (skills/app-test/SKILL.md) that the agents rate by — never a looser wording of it
+// the same lines as rule E6 (rules/app-test.md) that the agents rate by — never a looser wording of it
 const SEV_MEANING = { critical: 'the app crashes, shows an error screen or throws an error it does not handle, loses the user\'s data, shows data that contradicts itself, or does not build or start', major: 'a screen the user cannot reach or leave, typed data lost, stuck with no connection or a refused permission, content cut off, overlapping, unreadable or under a system bar or the keyboard, or a Flutter error in the device log', minor: 'a tap target under the platform minimum, or a suggestion (PROPOSAL)' }
 // every app-problem kind is in exactly one category; 'test' (the test run itself) is never an app problem
 export const CATEGORIES = [
@@ -1637,7 +1637,7 @@ function deviceReset(a) {
   return `reset ${avd}: ${killed.length} process(es) driving it stopped, emulator stopped, started with its data wiped (apps, caches, temp files), booted as ${serial}, ${st.settled ? `settled in ${st.seconds} s` : `still busy after ${st.seconds} s (${st.busy.at(-1)}% CPU) — expect it slow`}; ${mem()} — use that serial from now on`
 }
 
-// ── Layout suspects (responsive skill R1, R3, R5, R7, R12) ─────────────────────────────────────────────────
+// ── Layout suspects (responsive rules R1, R3, R5, R7, R12) ─────────────────────────────────────────────────
 // A literal wider than the smallest phone (320 pt) or taller than its screen (568 pt) (R3); a size scaled by the screen
 // (R5); a Positioned top offset over 200 pt — an absolute layout (R3); a layout switched on orientation (R1); the
 // user's text size switched off (R7); MediaQuery.of(context).size/.padding/.viewInsets where sizeOf/paddingOf/
@@ -1666,7 +1666,7 @@ const GENERATED = /\.(g|freezed|gr|mocks|config)\.dart$|^lib\/(generated|l10n)\/
 function layoutLintCmd(root) {
   const files = walk(root).filter((f) => f.startsWith('lib/') && f.endsWith('.dart') && !GENERATED.test(f)).map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')])
   const bad = layoutLint(files)
-  if (bad.length) throw new Error(`LAYOUT SUSPECTS (${bad.length}) — responsive skill R0: each is a defect only when a size-matrix test fails on it:\n${bad.join('\n')}\nA deliberate one is marked with // layout-ok: <why>.`)
+  if (bad.length) throw new Error(`LAYOUT SUSPECTS (${bad.length}) — responsive rules R0: each is a defect only when a size-matrix test fails on it:\n${bad.join('\n')}\nA deliberate one is marked with // layout-ok: <why>.`)
   return `layout ok — ${files.length} file(s) in lib/, no suspect`
 }
 

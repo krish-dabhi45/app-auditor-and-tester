@@ -1,5 +1,5 @@
 // test/app_auditor_and_tester/fits_screen.dart — copied by app-auditor-and-tester; never edited by hand.
-// Every screen size the app must fit (responsive skill R0) and what "fits" means — for an existing app: no AppKeys
+// Every screen size the app must fit (responsive rules R0) and what "fits" means — for an existing app: no AppKeys
 // needed, tap targets are found by widget type.
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -22,7 +22,7 @@ const phoneCases = [
   ScreenCase('iPhone 17 Pro Max 440x956', Size(440, 956), 62, 34),
 ];
 // The text sizes a phone of this case has: ×3 is iOS's accessibility range only — Android's largest font size is 2.0
-// (200%), so an Android case stops at ×2 (responsive skill R0).
+// (200%), so an Android case stops at ×2 (responsive rules R0).
 List<double> textScales(ScreenCase c) => c.android ? const [1, 2] : const [1, 2, 3];
 
 // Only when the app declares landscape (Info.plist UISupportedInterfaceOrientations, AndroidManifest screenOrientation,
@@ -32,7 +32,7 @@ const landscapeCases = [
   ScreenCase('Android landscape 914x411', Size(914, 411), 24, 0, android: true),
 ];
 // Only when the run tests tablet/iPad sizes — asked for at the start of the audit, never guessed from the project
-// (responsive skill R0): medium width (600–839) and expanded width (≥ 840).
+// (responsive rules R0): medium width (600–839) and expanded width (≥ 840).
 const tabletCases = [
   ScreenCase('iPad mini 744x1133', Size(744, 1133), 24, 20),
   ScreenCase('Android tablet 800x1280', Size(800, 1280), 24, 48, android: true),
@@ -102,7 +102,7 @@ RenderObject? _commonLayout(RenderObject a, RenderObject b) {
   return null;
 }
 
-/// The screen on [c] fits (responsive skill R0):
+/// The screen on [c] fits (responsive rules R0):
 /// - no overflow or layout error (R3, R4);
 /// - every tap target (found by widget type), brought to the middle of its scroll view, is inside the screen and the
 ///   safe area (R2) — with [keyboard] open only the text fields are checked, against the keyboard (R9);

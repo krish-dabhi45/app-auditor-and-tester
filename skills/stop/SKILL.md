@@ -19,7 +19,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" stop "<project folder>" --run 
 
 (It finds the Android SDK the same way the installer did — ANDROID_HOME, ANDROID_SDK_ROOT, or Android Studio's default folder on macOS, Linux or Windows. If the run was started with an `androidSdk` arg, add `--sdk "<that path>"`.) It records the stop in the run's timing, shuts down the plugin's own `app-factory-*` simulators and `af-*` emulators — only if this run held the device lock, never any other device, and it deletes none — and releases the device lock and the run lock. It keeps the code and its git history, `.pipeline/` state, test worktrees and branches, and screenshots.
 
-**4. Tell the user,** in this order: the lines the command printed, exactly; then "To pick it up later, say 'resume the app-auditor-and-tester run' in this chat." (Not "continue": after a finished audit, "continue" starts the fix stage.)
+**4. Tell the user,** in this order: the lines the command printed, exactly; then "To pick it up later, say 'resume the app-auditor-and-tester run' in this chat." (The fix stage is a separate command, /app-auditor-and-tester:fix-app — never started by "resume" or "continue".)
 
 ## Resuming a stopped run (only when the user asks to resume it)
 

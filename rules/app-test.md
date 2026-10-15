@@ -1,13 +1,8 @@
----
-name: app-test
-description: How app-auditor-and-tester audits, then (when the user says continue) fixes, an existing Flutter app with no PRD or contract — the two stages and the audit report, mapping the app into a tree from its code, exploring every node on a simulator, writing size-matrix widget tests and one device flow test per branch, running them on parallel simulators and Android, filing proven findings, fixing within disjoint file lanes, the scripted stuck-app ladder, the visual-consistency check, senior QA, and the final audit. Use in an app-auditor-and-tester run (.pipeline/TREE.md present).
----
-
 # Testing an existing app (app-auditor-and-tester)
 
-**Two stages.** The **audit** (the workflow with no input) finds, proves and records every problem and writes `.pipeline/AUDIT_REPORT.md` for the user's head; it changes NOTHING in the app — only this plugin's test files are written, on the branch `app-auditor-and-tester` — and ends paused, devices shut down, locks released. The **fix** stage (`{"stage":"fix"}`, run only after the user says continue) starts only when `P audit check` confirms the code is the commit the audit tested; it fixes in lanes, re-runs only what the fixes affect, checks every changed screen against its audit baseline, and the same report then shows how each problem was fixed. In the audit stage sections 5 and 7 do not apply; in the fix stage sections 1–3 and 8 do not run again.
+**Two stages.** The **audit** (the workflow with no input) finds, proves and records every problem and writes `.pipeline/AUDIT_REPORT.md` for the user's head; it changes NOTHING in the app — only this plugin's test files are written, on the branch `app-auditor-and-tester` — and ends paused, devices shut down, locks released. The **fix** stage (`{"stage":"fix"}`, started only by /app-auditor-and-tester:fix-app) starts only when `P audit check` confirms the code is the commit the audit tested; it fixes in lanes, re-runs only what the fixes affect, checks every changed screen against its audit baseline, and the same report then shows how each problem was fixed. In the audit stage sections 5 and 7 do not apply; in the fix stage sections 1–3 and 8 do not run again.
 
-Every rule here is a requirement. `P` means the pipeline command your prompt gives you (`node ".../pipeline.mjs"`, maybe with `PIPELINE_DIR=…` in front). Never edit `.pipeline/` by hand. Layout rules R0–R13 are in the responsive skill; read the one your prompt names.
+Every rule here is a requirement. `P` means the pipeline command your prompt gives you (`node ".../pipeline.mjs"`, maybe with `PIPELINE_DIR=…` in front). Never edit `.pipeline/` by hand. Layout rules R0–R13 are in the responsive rules; read the one your prompt names.
 
 ## 0. Rules for every agent
 
@@ -90,7 +85,7 @@ The fix planner routes every open blocking finding to a lane (`P finding route <
 0. You work in your own git worktree (`<project>.worktrees/fix-<lane>`, your prompt makes it), so the other lanes' half-finished edits never reach your tests and your scope check sees only your changes; after all lanes finish, a merge step joins them.
 1. Base: `git rev-parse HEAD` once, before your first change; and the whole widget suite once, before it: `flutter test -r failures-only --file-reporter json:<before.json> --no-pub` — other findings' proof tests may fail in it; that is expected.
 2. Reproduce it with a test that FAILS — its own responsive widget test usually already fails; else add one (`test/app_auditor_and_tester/fix_<Xn>_test.dart`).
-3. Fix the cause with the smallest change in your files (responsive skill table; R13: every other screen size looks as before).
+3. Fix the cause with the smallest change in your files (responsive rules table; R13: every other screen size looks as before).
 4. `P scope <base> <your files> <your fix tests>` must print "in scope".
 5. `flutter analyze` shows no new issue, and the same suite again into `<after.json>`: `P compare <before.json> <after.json>` must print "no regression" (nothing that passed before your change fails now — the app's own tests included); your findings' tests pass.
 6. Commit only your files. Then record the cause and the fix — required before a finding can be resolved or marked pending, and what `.pipeline/TESTCASES.md` shows for it:

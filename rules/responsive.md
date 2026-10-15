@@ -1,8 +1,3 @@
----
-name: responsive
-description: The responsive and adaptive UI rules (R0–R13) app-auditor-and-tester audits, tests and fixes in an existing Flutter app — every screen, text, button and panel fitting every phone size, text size and orientation the app declares (and tablet sizes when the run was asked to test them), with LayoutBuilder, MediaQuery.sizeOf, Flexible, Expanded, AspectRatio and SafeArea, without changing how the app looks where it already works. Use when auditing, testing or fixing layout in an app-auditor-and-tester run (.pipeline/TREE.md present).
----
-
 # Responsive and adaptive UI — rules for an existing Flutter app
 
 Every rule is a requirement and has a number; a finding cites it (`R4`). `P` is the pipeline command your prompt gives you.
@@ -35,7 +30,7 @@ The size matrix (`test/app_auditor_and_tester/fits_screen.dart`, copied from the
 - **R10. Wide windows (only when the run tests tablet sizes, or when the app declares landscape).** At medium width and above, content is not a phone layout stretched to 1000+ pt: forms and reading text are capped (`Center` + `ConstrainedBox(maxWidth: 600)`), grids gain columns (`LayoutBuilder`), and a bottom navigation bar may become a `NavigationRail` (Material: bottom bar under 600, rail from 600 — docs.flutter.dev/ui/adaptive-responsive/general). Adding a whole new tablet layout is out of scope: a PROPOSAL.
 - **R11. Orientation and form factors are the app's decision.** Test the orientations the app declares, and tablet sizes only when the run was asked to test them (R0). Flutter advises against locking portrait (docs.flutter.dev/ui/adaptive-responsive/best-practices), but changing what an existing app supports is a product decision: a minor PROPOSAL, never a fix in this run — and in a phones-only run, no tablet layout (missing or not) is a finding or a proposal at all.
 - **R12. Read only what you need from MediaQuery.** `MediaQuery.sizeOf`, `paddingOf`, `viewInsetsOf` instead of `MediaQuery.of(context).size`: "this function will only rebuild the context when this specific attribute changes, not when any attribute changes" (api.flutter.dev, MediaQuery.sizeOf). Minor; fixed when the file is changed for another reason, or in the final audit.
-- **R13. Same look where it already works.** A fix changes the layout only where a test proved it broken. On the device its baseline was taken on, the screen must look the same after the fix as on that baseline unless the defect showed there too — checked with `screen-diff` in the final audit (app-test skill section 7). No redesign, no new colours, fonts, spacing scale or widgets the app does not already use; no new package.
+- **R13. Same look where it already works.** A fix changes the layout only where a test proved it broken. On the device its baseline was taken on, the screen must look the same after the fix as on that baseline unless the defect showed there too — checked with `screen-diff` in the final audit (app-test rules section 7). No redesign, no new colours, fonts, spacing scale or widgets the app does not already use; no new package.
 
 ## Which widget for which defect
 
