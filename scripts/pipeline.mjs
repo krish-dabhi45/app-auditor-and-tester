@@ -23,7 +23,8 @@
 //   feature <Nn> <failing|passing|blocked> [title, or for blocked the reason...]
 //   testcases [--root <dir>] — registers every test in test/app_auditor_and_tester/ and integration_test/app_auditor_and_tester/ (T1, T2, …)
 //   results <report.json> --on <widget|ios-se|ios-17|ios-pro-max|android> — each test's result from `flutter test --file-reporter json:<report.json>`
-//   compare <before.json> <after.json> — fails on a test that passed before a change and does not now (a fixer's regression check)
+//   compare <before.json> <after.json> [--before-root <dir>] — fails on a test that passed before a change and does not now (a
+//                              fixer's regression check; --before-root: the checkout the before report ran in, when not this one)
 //   coverage [--root <dir>]  — fails unless every node that is not blocked has a test named after it ("N12 …")
 //   affected <baseRef> [--root <dir>] — nodes whose files changed since baseRef (from the branches' files) → the tests to re-run
 //   shard <n> [--root <dir>] — splits integration_test/app_auditor_and_tester/*_flow_test.dart across n runners by size
@@ -1573,7 +1574,15 @@ function emulatorCmd(a) {
   let stoppedAt = 'as many as asked for'
   for (let k = 1; k <= count; k++) {
     const name = instanceName(avd, k), up = runningSerial(sdk, name)
-    if (up) { serials.push(up); continue }
+    if (up) {
+      // already running: its memory is in use, so what is free now must hold the test build beside it — this run's idle
+      // Gradle/Kotlin daemons are stopped first; still short → refused, as a fresh start would be
+      if (k === 1 && buildMB && !roomBeside(freeMB(), buildMB).ok) {
+        const text = makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--gradle-only']), r = roomBeside(freeMB(), buildMB)
+        if (!r.ok) throw new Error(`NOT ENOUGH MEMORY: the emulator ${name} is running and ${r.why}; ${text} — do not build or test on it now; record it with untested android and go on without it`)
+      }
+      serials.push(up); continue
+    }
     if (k === 1) {
       makeRoom(['--root', o('--root') || '.', '--sdk', sdk, '--for', kind])
       if (diskGb() < 6) throw new Error(`NOT ENOUGH DISK: ${diskGb()} GB free, 6 GB needed — do not start the emulator; record it with untested android`)
@@ -1607,6 +1616,8 @@ export function ensureInstanceAvd(sdk, base, name) {
   if (avdImageOf(avdConfig(name)) !== img) throw new Error(`${name} could not be made from ${img} with avdmanager — the other emulators go on without it`)
   return `${name}: made from ${img} (${device})`
 }
+// A test build beside an emulator that already runs: it fits when what is free now holds the build and the reserve
+export const roomBeside = (free, buildMB) => (free >= RESERVE_MB + buildMB ? { ok: true } : { ok: false, why: `a test build beside it needs ${buildMB} MB${keptFree()}, ${free} MB available — ${RESERVE_MB + buildMB - free} MB more must be free (close other apps)` })
 // Why no more instance is started ('' = start one): enough already, or one more does not fit — its memory (with the reserve
 // kept free, measured with the others running) or the CPU (EMU_HOST_CORES cores each) or the disk (6 GB)
 export function moreEmulators({ want, running, freeMB: free, needMB, cores, diskGb }) {
@@ -1912,9 +1923,12 @@ function run([cmd, ...a]) {
     return `audit report: ${path.join(dir(), 'AUDIT_REPORT.md')}`
   }
   if (cmd === 'compare') {
-    const [b0, a0] = a
-    if (!b0 || !a0 || !fs.existsSync(b0) || !fs.existsSync(a0)) throw new Error('compare <before.json> <after.json> — two reports of the same flutter test command, before and after your change')
-    const root = process.cwd(), bad = regressions(parseJsonReport(fs.readFileSync(b0, 'utf8'), root), parseJsonReport(fs.readFileSync(a0, 'utf8'), root))
+    const [b0, a0] = a, bi = a.indexOf('--before-root')
+    if (!b0 || !a0 || !fs.existsSync(b0) || !fs.existsSync(a0)) throw new Error('compare <before.json> <after.json> [--before-root <the checkout the before report ran in>] — two reports of the same flutter test command, before and after your change')
+    // the planner runs the "before" suite once per round in the main checkout; each lane runs "after" in its own worktree
+    // of the same commit — each report's paths are read relative to where it ran, so the same test has the same key
+    const real = (d) => { try { return fs.realpathSync.native(d) } catch { return path.resolve(d) } }, root = real(process.cwd()), broot = bi >= 0 ? real(a[bi + 1]) : root
+    const bad = regressions(parseJsonReport(fs.readFileSync(b0, 'utf8'), broot), parseJsonReport(fs.readFileSync(a0, 'utf8'), root))
     if (bad.length) throw new Error(`REGRESSIONS (${bad.length}) — passed before your change, not now:\n${bad.join('\n')}`)
     return 'no regression: every test that passed before your change still passes'
   }
@@ -2640,6 +2654,18 @@ function selftest() {
   const rb = parseJsonReport(mk([['N1 a', 1, 'success'], ['N2 b', 2, 'error'], ['N3 c', 3, 'success']]), '/p'), ra = parseJsonReport(mk([['N1 a', 1, 'error'], ['N2 b', 2, 'error'], ['N3 c', 3, 'success']]), '/p')
   assert.deepEqual(regressions(rb, ra), ['test/app_auditor_and_tester/a_test.dart:1 N1 a — failed'])
   assert.deepEqual(regressions(rb, rb), [])
+  // the "before" suite once per round in the main checkout, "after" in a lane's worktree of the same commit: read each
+  // relative to where it ran — without --before-root every test would look missing from the worktree
+  { const main = fs.mkdtempSync(path.join(os.tmpdir(), 'cmp-main-')), lane = fs.mkdtempSync(path.join(os.tmpdir(), 'cmp-lane-')), cwd0 = process.cwd()
+    const rep2 = (root, st) => [JSON.stringify({ type: 'testStart', test: { id: 1, name: 'N1 a', suiteID: 0, line: 1, url: `file://${root}/test/app_auditor_and_tester/a_test.dart` } }), JSON.stringify({ type: 'testDone', testID: 1, result: st, hidden: false })].join('\n')
+    fs.writeFileSync(path.join(main, 'before.json'), rep2(fs.realpathSync(main), 'success')); fs.writeFileSync(path.join(lane, 'after.json'), rep2(fs.realpathSync(lane), 'success'))
+    process.chdir(lane)
+    try {
+      assert.throws(() => run(['compare', path.join(main, 'before.json'), 'after.json']), /REGRESSIONS \(1\)/, 'without --before-root the lane misreads the planner\'s report')
+      assert.match(run(['compare', path.join(main, 'before.json'), 'after.json', '--before-root', main]), /^no regression/)
+      fs.writeFileSync(path.join(lane, 'after.json'), rep2(fs.realpathSync(lane), 'error'))
+      assert.throws(() => run(['compare', path.join(main, 'before.json'), 'after.json', '--before-root', main]), /REGRESSIONS \(1\)[^]*N1 a — failed/, 'and still finds a real one')
+    } finally { process.chdir(cwd0) } }
 
   // locks: the holder is the Claude Code process; a lock whose process exited is taken over, a live one never
   assert.equal(pidAlive(deadPid), false); assert.equal(pidAlive(process.pid), true)
@@ -2877,6 +2903,9 @@ function selftest() {
   // more emulators side by side: while one more fits — memory measured with the others running, 3 cores each, 6 GB disk
   const em = { want: 3, running: 1, freeMB: 9000, needMB: 3584, cores: 12, diskGb: 40 }
   assert.equal(moreEmulators(em), ''); assert.equal(moreEmulators({ ...em, running: 3 }), 'as many as asked for')
+  // an emulator already running: a test build beside it needs the build and the reserve free now (else NOT ENOUGH MEMORY)
+  assert.equal(roomBeside(RESERVE_MB + 3900, 3900).ok, true); assert.equal(roomBeside(RESERVE_MB + 3899, 3900).ok, false)
+  assert.match(roomBeside(1295, 3900).why, new RegExp(`needs 3900 MB[^]*1295 MB available — ${RESERVE_MB + 3900 - 1295} MB more must be free`))
   assert.match(moreEmulators({ ...em, freeMB: 3000 }), /^memory: 3000 MB available, 3584 MB needed for one more/)
   assert.match(moreEmulators({ ...em, cores: 4 }), /^CPU: 4 cores, 3 for each emulator/); assert.equal(moreEmulators({ ...em, cores: 6 }), '', '6 cores: a second fits')
   assert.match(moreEmulators({ ...em, cores: 6, running: 2 }), /^CPU/); assert.match(moreEmulators({ ...em, diskGb: 5 }), /^disk: 5 GB free/)
