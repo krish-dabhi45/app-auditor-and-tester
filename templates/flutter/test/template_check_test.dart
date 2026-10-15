@@ -17,12 +17,18 @@ Future<void> fails(WidgetTester t, ScreenCase c, Widget w, Pattern why, {double 
   try { await expectFitsScreen(t, c); } catch (e) { err = e; }
   expect(err, isA<TestFailure>(), reason: 'expected a failure on ${c.name}');
   expect(err.toString(), contains(why));
+  expect(err.toString(), contains('${c.name} text ×${textScale.toInt()}:'), reason: 'every failure names its case and text size');
 }
 
 void main() {
+  test('text x3 only on the iPhone cases: Android\'s largest font size is x2', () {
+    for (final c in [...phoneCases, ...landscapeCases, ...tabletCases]) {
+      expect(textScales(c), c.android ? [1, 2] : [1, 2, 3], reason: c.name);
+    }
+  });
   for (final c in phoneCases) {
-    testWidgets('good screen fits ${c.name} at text x1, x2, x3', (t) async {
-      for (final s in [1.0, 2.0, 3.0]) {
+    testWidgets('good screen fits ${c.name} at every text size it has', (t) async {
+      for (final s in textScales(c)) {
         await pumpScreen(t, c, good, textScale: s);
         await expectFitsScreen(t, c, fullText: s == 1.0);
       }

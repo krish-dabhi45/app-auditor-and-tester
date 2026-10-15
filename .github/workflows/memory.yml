@@ -1,12 +1,14 @@
 # Checks the plugin's memory figures live on real Linux, Windows and macOS machines (scripts/memcheck.mjs), on Linux
 # once more inside a container with a 1 GB memory limit, and runs the plugin's own test suites on all three — any
 # failure fails the run.
+# The size-matrix template (templates/flutter/test) runs in a scratch Flutter app on Linux: correct layouts pass on
+# every size and text size a phone has, broken ones fail with the right reason.
 # The last job commits every result to the branch ci-memory-results (the repository is private, so its logs are not
 # public); `source-commit` there names the commit that was checked.
 name: memory
 on:
   push:
-    branches: [ci-memory]
+    branches: [ci-memory, ci-emulator]
   workflow_dispatch:
 permissions:
   contents: write
@@ -47,8 +49,28 @@ jobs:
           path: |
             memcheck-*.json
             suite-*.txt
+  template:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.47.7
+          cache: true
+      - name: the size-matrix template in a scratch Flutter app
+        run: |
+          flutter create -t package --project-name tplcheck "$RUNNER_TEMP/tpl" > /dev/null
+          mkdir -p "$RUNNER_TEMP/tpl/test/app_auditor_and_tester"
+          cp templates/flutter/test/*.dart "$RUNNER_TEMP/tpl/test/app_auditor_and_tester/"
+          cd "$RUNNER_TEMP/tpl" && flutter test test/app_auditor_and_tester/template_check_test.dart -r expanded 2>&1 | tee "$GITHUB_WORKSPACE/template-check.txt"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-template
+          path: template-check.txt
   report:
-    needs: check
+    needs: [check, template]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -58,9 +80,10 @@ jobs:
           merge-multiple: true
       - name: commit the results to ci-memory-results
         run: |
-          mkdir r && cp results/* r/ 2>/dev/null; cd r
+          mkdir r && { cp results/* r/ 2>/dev/null || echo "no results were uploaded"; }; cd r
           echo "${{ github.sha }}" > source-commit
           echo "${{ needs.check.result }}" > check-result
+          echo "${{ needs.template.result }}" > template-result
           git init -q && git add -A
-          git -c user.name=memory-check -c user.email=memory-check@localhost commit -qm "memory check of ${{ github.sha }}: ${{ needs.check.result }}"
+          git -c user.name=memory-check -c user.email=memory-check@localhost commit -qm "memory check of ${{ github.sha }}: ${{ needs.check.result }}, template ${{ needs.template.result }}"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-memory-results

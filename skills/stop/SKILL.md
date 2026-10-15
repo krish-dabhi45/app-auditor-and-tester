@@ -19,12 +19,12 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" stop "<project folder>" --run 
 
 (It finds the Android SDK the same way the installer did — ANDROID_HOME, ANDROID_SDK_ROOT, or Android Studio's default folder on macOS, Linux or Windows. If the run was started with an `androidSdk` arg, add `--sdk "<that path>"`.) It records the stop in the run's timing, shuts down the plugin's own `app-factory-*` simulators and `af-*` emulators — only if this run held the device lock, never any other device, and it deletes none — and releases the device lock and the run lock. It keeps the code and its git history, `.pipeline/` state, test worktrees and branches, and screenshots.
 
-**4. Tell the user,** in this order: the lines the command printed, exactly; then "To pick it up later, say 'resume the app-auditor-and-tester run' in this chat." (Not "continue": after a finished audit, "continue" starts the fix stage.)
+**4. Tell the user,** in this order: the lines the command printed, exactly; then "To pick it up later, say 'resume the app-auditor-and-tester run' in this chat." (The fix stage is a separate command, /app-auditor-and-tester:fix-app — never started by "resume" or "continue".)
 
 ## Resuming a stopped run (only when the user asks to resume it)
 
 1. From the project folder: `node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" resume "<project folder>"`. It takes the run lock again and, if the run had them, the shared devices. If it fails because another project's run holds the devices, tell the user that project's name from the message and stop — continue after that run ends.
 2. Call the Workflow tool with `name: "app-auditor-and-tester:test-app"`, the same `args` as the stopped run, and `resumeFromRunId` set to the run ID the resume command printed. Steps that had finished return their saved results; the steps that were running when it stopped start over.
-3. If the Workflow tool answers that there is nothing to resume (the run was started in another session), tell the user the run cannot be continued from here and that `/app-auditor-and-tester:test-app` starts it over as a new run.
+3. If the Workflow tool answers that there is nothing to resume (the run was started in another session), tell the user the run cannot be continued from here, and that it starts over as a new run with `/app-auditor-and-tester:test-app` (an audit) or `/app-auditor-and-tester:fix-app` (a fix stage).
 
 To abandon a stopped run instead and remove its leftovers (worktrees, build output and caches, backup files): `node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" cleanup "<project folder>" --done` from the project folder — only when the user asks for it.

@@ -57,4 +57,4 @@ fi
 echo "installed. Next:"
 echo "  1. open $PROJECT in VS Code, open the Claude Code panel in a NEW chat"
 echo "  2. type /app-auditor-and-tester:test-app — the audit: changes nothing in the app, ends with $PROJECT/.pipeline/AUDIT_REPORT.md"
-echo "  3. read the report; to fix what it found, say continue in the same chat (runs the fix stage on branch app-auditor-and-tester)"
+echo "  3. read the report; to fix what it found, run /app-auditor-and-tester:fix-app (the fix stage, on branch app-auditor-and-tester)"
