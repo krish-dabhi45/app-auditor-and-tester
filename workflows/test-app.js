@@ -66,7 +66,7 @@ const STAGE = ARGS.stage || 'audit'
 if (!['audit', 'fix'].includes(STAGE)) throw new Error(`unknown stage "${STAGE}" — audit (the default) or fix`)
 const AUDIT = STAGE === 'audit'
 // ponytail: a workflow script cannot ask where its plugin lives, so install.sh (configure.mjs) writes these defaults for this machine.
-const ROOT = ARGS.root || '/Users/mach/testing/app-factory-test'
+const ROOT = ARGS.root || '/Users/mach/tools/app-auditor-and-tester'
 const FLUTTER = ARGS.flutter || '/Users/mach/Flutter Workspace/flutter/bin/flutter'
 const ANDROID_SDK = ARGS.androidSdk || '/Users/mach/Library/Android/sdk'
 const JAVA_HOME = ARGS.javaHome || '/opt/homebrew/opt/openjdk@17'
