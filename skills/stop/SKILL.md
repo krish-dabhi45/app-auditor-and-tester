@@ -25,6 +25,6 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" stop "<project folder>" --run 
 
 1. From the project folder: `node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" resume "<project folder>"`. It takes the run lock again and, if the run had them, the shared devices. If it fails because another project's run holds the devices, tell the user that project's name from the message and stop — continue after that run ends.
 2. Call the Workflow tool with `name: "app-auditor-and-tester:test-app"`, the same `args` as the stopped run, and `resumeFromRunId` set to the run ID the resume command printed. Steps that had finished return their saved results; the steps that were running when it stopped start over.
-3. If the Workflow tool answers that there is nothing to resume (the run was started in another session), tell the user the run cannot be continued from here and that `/app-auditor-and-tester:test-app` starts it over as a new run.
+3. If the Workflow tool answers that there is nothing to resume (the run was started in another session), tell the user the run cannot be continued from here, and that it starts over as a new run with `/app-auditor-and-tester:test-app` (an audit) or `/app-auditor-and-tester:fix-app` (a fix stage).
 
 To abandon a stopped run instead and remove its leftovers (worktrees, build output and caches, backup files): `node "${CLAUDE_PLUGIN_ROOT}/scripts/pipeline.mjs" cleanup "<project folder>" --done` from the project folder — only when the user asks for it.

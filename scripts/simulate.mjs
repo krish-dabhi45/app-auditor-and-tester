@@ -56,7 +56,7 @@ async function sim(name, args, over = {}) {
     if (label.startsWith('final audit')) return { verdict: 'pass', passing: [], fixed: [], consistency: 'N1: 0 regions — ok', ...st() }
     if (label === 'final checks') return { coverageOk: true, strayOk: true, ownTestsOk: true, analyzeOk: true, widgetOk: true, output: 'ok' }
     if (label === 'audit report + close') return { summary: '- **Problems found:** 3', timing: 'paused' }
-    if (label.startsWith('report')) return { timing: 'ended', cleanup: 'cleanup: freed 1 MB' }
+    if (label.startsWith('report')) return { summary: '- **Every problem in the app is fixed**', timing: 'ended', cleanup: 'cleanup: freed 1 MB' }
     return 'done' // an agent without a schema returns its final text
   }
   const agent = async (prompt, opts = {}) => {
@@ -242,6 +242,10 @@ check(together(x, 'consistency ios-17', 'consistency ios-se') && together(x, 'co
 check(x.calls.indexOf('final fixes') < x.calls.indexOf('consistency setup') && x.calls.indexOf('final checks') === x.calls.indexOf('final audit + fix') + 1, 'final: code fixes, the consistency check, the verdict, then the separate script checks')
 check(/--done --devices/.test(x.prompts['report + cleanup + release']) && x.res.report === '/p/app/.pipeline/AUDIT_REPORT.md', 'done: full cleanup; the same report now shows each fix')
 check(bad(x).length === 0, `no undefined/NaN in any prompt ${bad(x).join(', ')}`)
+check(/every problem the audit report lists — critical, major and minor/.test(x.prompts['plan fixes r1']) && /every finding of the list is routed, none left out/.test(x.prompts['plan fixes r1']) && /FAILING WITH NO FINDING THAT NAMES THEM/.test(x.prompts['plan fixes r1']), 'the planner routes every problem the report lists, minor included, and settles every failing test no finding explains')
+check(/finding resolve <Xn> --on ios-17 /.test(x.prompts['test r1 iOS runner 1']) && /finding resolve <Xn> --on ios-se /.test(x.prompts['test r1 iOS runner 2']) && /marked \[ios\] or \[both\]/.test(x.prompts['test r1 iOS runner 1']) && /finding resolve <Xn> --on android /.test(x.prompts['test A1 Android runner']), 'a runner confirms a pending fix on its own device, for that platform only')
+check(/blocking 0 — every problem the report lists, critical, major and minor, and every one found while fixing, fixed and confirmed on a device/.test(x.prompts['final audit + fix']) && /Fixed, awaiting a device test[^]*do its check on the device it names/.test(x.prompts['final audit + fix']) && /every finding still in [^\n]*"Open findings"/.test(x.prompts['final fixes']), 'the final steps fix whatever is still open and confirm every waiting fix on its device; pass needs nothing left')
+check(x.res.summary === '- **Every problem in the app is fixed**' && /the summary above, word for word/.test(x.res.nextStep) && /Add no statement of your own/.test(x.res.nextStep) && /Return summary = the "## 1\. Summary" section/.test(x.prompts['report + cleanup + release']), 'the fix stage returns the report\'s summary and what to tell the user — fix-app has something to show word for word')
 
 x = await sim('fix: "fix" typed after the command', 'fix')
 check(x.res.stage === 'fix' && /audit check/.test(x.prompts.setup), 'the word fix selects the fix stage')
@@ -268,13 +272,17 @@ x = await sim('fix: two lanes in parallel → round 2 re-runs only the affected 
 show(x)
 check(together(x, 'fix r1 lane1', 'fix r1 lane2'), 'the two lanes are fixed at the same time')
 check(/Your worktree: remove a leftover one[^\n]*worktrees\/fix-lane1[^\n]*-b fix-r1-lane1/.test(x.prompts['fix r1 lane1']) && /compare "<your scratchpad>\/before-lane1\.json" "<your scratchpad>\/after-lane1\.json"/.test(x.prompts['fix r1 lane1']), 'each lane fixes in its own worktree and proves no regression')
-check(/finding fixed <Xn> --cause "<file:line — what was wrong, in words>" --change/.test(x.prompts['fix r1 lane1']) && /by hand: <the exact steps/.test(x.prompts['fix r1 lane1']), 'fixers record the cause and fix; a by-hand fix waits for a device re-check')
+check(/finding fixed <Xn> --cause "<file:line — what was wrong, in words>" --change/.test(x.prompts['fix r1 lane1']) && /never resolve it yourself/.test(x.prompts['fix r1 lane1']) && /by hand: on <ios-se\|ios-17\|ios-pro-max\|android>\[ at <content size or font scale>\]/.test(x.prompts['fix r1 lane1']), 'fixers record the cause and fix, never resolve: each fix waits for its check on a simulator')
+check(/section 5 step 8, the gaps around your fix/.test(x.prompts['fix r1 lane1']) && /found while fixing <Xn>:/.test(x.prompts['fix r1 lane1']) && /critical, major and minor alike/.test(x.prompts['fix r1 lane1']), 'each fixer looks for the same problem next to its fix and files and fixes what a test shows')
 check(/fix-r1-lane2 \(allowed: lib\/b\.dart lib\/c\.dart test\/app_auditor_and_tester\/fix_X2_test\.dart test\/app_auditor_and_tester\/fix_X3_test\.dart\)/.test(x.prompts['merge fixes r1']) && /finding reopen <Xn>/.test(x.prompts['merge fixes r1']), 'the lanes are merged each against its own files; an unmerged lane\'s findings are reopened')
 check(/finding reopen <Xn> "<test name> still fails/.test(x.prompts['test r1 iOS runner 1']), 'a fix whose test still fails on the device is reopened')
 check(x.calls.includes('plan fixes r2') && /affected B/.test(x.prompts['test setup r2']) && !x.calls.some((c, i) => /Android/.test(c) && i < x.calls.indexOf('plan fixes r2')), 'round 2 fixes again and runs only the affected tests; no Android before the iOS phase ends')
 
-x = await sim('fix: a by-hand fix is re-checked on the device', FIX, { 'merge r1': { merged: [], rejected: [], ...st(1, 1) }, 'recheck r1 ios': { rechecked: ['X5'], resolved: ['X5'], reopened: [], ...st(0) } })
-show(x); check(x.calls.indexOf('recheck r1 ios') === x.calls.indexOf('merge r1') + 1 && /Fresh install/.test(x.prompts['recheck r1 ios']) && !x.calls.includes('plan fixes r2'), 'the re-check runs after the merge; resolved → no extra round')
+x = await sim('fix: fixes waiting for their device check → re-checked on the device each names', FIX, { 'merge r1': { merged: [], rejected: [], ...st(1, 1) } })
+show(x)
+{ const rc = ['recheck r1 ios-17', 'recheck r1 ios-se', 'recheck r1 ios-pro-max'], at = rc.map((l) => x.calls.indexOf(l))
+  check(at[0] === x.calls.indexOf('merge r1') + 1 && at[1] === at[0] + 1 && at[2] === at[1] + 1 && !together(x, rc[0], rc[1]) && !x.calls.includes('plan fixes r2'), 'after the merge, one iPhone at a time; resolved → no extra round')
+  check(/starts with "by hand: on ios-se"/.test(x.prompts[rc[1]]) && !/each whose check is a flow test name/.test(x.prompts[rc[1]]) && /each whose check is a flow test name \(no runner ran it\)/.test(x.prompts[rc[0]]) && /content_size <size>/.test(x.prompts[rc[1]]) && /finding resolve <Xn> --on ios-se /.test(x.prompts[rc[1]]) && /None → return empty lists at once, without building/.test(x.prompts[rc[1]]), 'each re-check does the checks naming its own device at the text size named, the iPhone 17 also any flow test no runner ran') }
 
 x = await sim('fix: round 2 changes nothing → stops, not done', FIX, {
   'merge r1': { merged: [], rejected: [], ...st(2) }, 'plan fixes r2': { lanes: [], ...st(2) },
@@ -339,10 +347,17 @@ x = await sim('audit: one iPhone fits only without the probes beside → the pro
   check(runner >= 0 && probe > runner && !together(x, 'test r1 iOS runner 1', 'test-quality probes') && qa >= 0 && sus > qa && !together(x, 'senior QA 1', 'layout suspects') && /run it once more without --beside/.test(x.prompts.devices), 'no room beside the iPhone: the probes run after its tests and the suspects after senior QA, never beside') }
 // the audited 8 GB Mac: the app does not build for iOS and the emulator does not fit — said when exploring finds no device
 x = await sim('audit: no device fits for exploring → said then, with why', undefined, { setup: { ...SETUP, iosBuilt: false, iosBuildIssue: 'code' }, devices: { ios: { standard: '', small: '', large: '' }, android: { standard: 'af-standard' }, ...mem(3) },
-  'explore setup': { writerSlots: 1, serials: [] } })
+  'explore setup': { writerSlots: 1, serials: [], why: 'NOT ENOUGH MEMORY: available 2504 MB, 3584 MB needed' } })
 ci = close0(x.prompts['audit report + close'])
-check(ci.skipped.some((l) => /^No device could run the app for exploring — iOS: the app does not build for iOS \(section 3\); Android: the emulator did not fit in memory/.test(l)) && x.logs.some((l) => /^No device could run the app for exploring/.test(l)) && x.logs.findIndex((l) => /^No device could run/.test(l)) < x.logs.findIndex((l) => /^tests /.test(l)), 'no device for exploring: said before the test writers finish, in the log and section 8, with why')
+check(ci.skipped.some((l) => /^No device could run the app for exploring — iOS: the app does not build for iOS \(section 3\); Android: no emulator started — NOT ENOUGH MEMORY: available 2504 MB, 3584 MB needed/.test(l)) && x.logs.some((l) => /^No device could run the app for exploring/.test(l)) && x.logs.findIndex((l) => /^No device could run/.test(l)) < x.logs.findIndex((l) => /^tests /.test(l)), 'no device for exploring: said before the test writers finish, in the log and section 8, with why')
 check(x.calls.includes('test-quality probes') && x.calls.includes('layout suspects'), 'and the checks that need no device still run')
+x = await sim('audit: the shared devices are busy → the exploring line says so, never "memory"', undefined, { setup: { ...SETUP, devicesClaimed: false } })
+ci = close0(x.prompts['audit report + close'])
+check(ci.skipped.some((l) => /^No device could run the app for exploring — the shared simulators and emulator were in use by another project's run\./.test(l)) && !ci.skipped.some((l) => /fitted in memory|did not fit/.test(l)), 'busy devices: the reason the run recorded')
+x = await sim('audit: the iOS test round could not be prepared → the probes still run', undefined, { 'test setup r1': null })
+check(x.calls.includes('test-quality probes') && x.calls.includes('merge r1') && /Base: the "app-auditor-and-tester: probes start" commit/.test(x.prompts['merge r1']), 'the probes need no device: they run and merge from their own start commit')
+x = await sim('fix: refused at the start → its message is returned', FIX, { setup: { ...FIX_SETUP, ready: false, reason: 'the code changed since the audit — run the audit again' } })
+check(x.res.aborted === true && x.res.message === 'the code changed since the audit — run the audit again', 'fix-app shows the refusal as the run gives it')
 x = await sim('audit: findings carry their platform; setup limits are recorded as not tested', undefined)
 check(Object.values(x.prompts).filter((p) => /Project directory:/.test(p)).every((p) => /--os <ios\|android\|both>/.test(p) && /is never a finding — record it with `[^`]*untested <ios\|android\|both>/.test(p)), 'every agent files a finding with its platform, and records a setup limit with untested')
 check(['android setup A1', 'senior QA Android setup'].every((k) => /untested android "<its message>"` and return serials \[\] — a limit of this computer, never a problem in the app/.test(x.prompts[k])) && !Object.values(x.prompts).some((p) => /critical finding "Android emulator/.test(p)), 'too little memory, too little disk, or a failed boot is "not tested", never a problem in the app')
