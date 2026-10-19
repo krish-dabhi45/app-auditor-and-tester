@@ -857,7 +857,17 @@ export function parseJsonReport(text, root) {
     let p = decodeURIComponent(String(u || '').replace(/^file:\/\//, '')).replace(/\\/g, '/')
     if (p.startsWith(wt)) p = `${root.replace(/\\/g, '/')}/${p.slice(wt.length).replace(/^[^/]+\//, '')}`
     const r = path.relative(root, p).replace(/\\/g, '/')
-    return r.startsWith('..') ? p : r
+    if (!r.startsWith('..')) return r
+    // the same folder spelled another way — a Windows 8.3 short name (C:/Users/RUNNER~1, which fs.realpathSync keeps
+    // and the checkout's real path expands; the Windows CI compare check, 2026-10-19), a symlink, a letter case: compared
+    // in the OS's own spelling; the part below the root keeps the report's own spelling, so keys keep their case
+    // (canon spells only what exists: the deepest folder that does is spelled, the rest added — a report's test file may
+    // be gone, and the CI check never writes one)
+    let d = p, below = []
+    while (!fs.existsSync(d) && path.dirname(d) !== d) { below.unshift(path.basename(d)); d = path.dirname(d) }
+    const cr = canon(root), cp = [canon(d), ...below].join('/')
+    if (!cp.startsWith(`${cr}/`)) return p
+    return p.split('/').slice(-cp.slice(cr.length + 1).split('/').length).join('/')
   }
   const started = new Map(), suites = new Map(), out = [], said = new Map()
   for (const l of text.split('\n')) {
@@ -2761,6 +2771,19 @@ function selftest() {
   const rb = parseJsonReport(mk([['N1 a', 1, 'success'], ['N2 b', 2, 'error'], ['N3 c', 3, 'success']]), '/p'), ra = parseJsonReport(mk([['N1 a', 1, 'error'], ['N2 b', 2, 'error'], ['N3 c', 3, 'success']]), '/p')
   assert.deepEqual(regressions(rb, ra), ['test/app_auditor_and_tester/a_test.dart:1 N1 a — failed'])
   assert.deepEqual(regressions(rb, rb), [])
+  // the report spells the project folder another way than its root (a symlink here; on Windows an 8.3 short name):
+  // still the same test, keyed below the root in the report's own spelling
+  { const real = fs.mkdtempSync(path.join(os.tmpdir(), 'spell-')), link = `${real}-link`
+    fs.mkdirSync(path.join(real, 'test', 'A'), { recursive: true }); fs.writeFileSync(path.join(real, 'test', 'A', 'b_test.dart'), '')
+    let linked = false; try { fs.symlinkSync(real, link, 'dir'); linked = true } catch { /* Windows without the symlink right: the 8.3 check below covers it */ }
+    if (linked) try {
+      const rep = [JSON.stringify({ type: 'testStart', test: { id: 1, name: 'N1 a', suiteID: 0, line: 1, url: `file://${link.replace(/\\/g, '/')}/test/A/b_test.dart` } }), JSON.stringify({ type: 'testDone', testID: 1, result: 'success', hidden: false })].join('\n')
+      assert.deepEqual(parseJsonReport(rep, fs.realpathSync.native(real)).map((t) => t.file), ['test/A/b_test.dart'], 'a second spelling of the root is the same root; the case below it is kept')
+      assert.deepEqual(parseJsonReport(rep, path.join(os.tmpdir(), 'not-this-project')).map((t) => t.file)[0].endsWith('/test/A/b_test.dart'), true, 'a file outside the root keeps its whole path')
+      fs.rmSync(path.join(real, 'test', 'A', 'b_test.dart'))
+      assert.deepEqual(parseJsonReport(rep, fs.realpathSync.native(real)).map((t) => t.file), ['test/A/b_test.dart'], 'and when the test file is gone (the CI compare check writes none)')
+    } finally { fs.rmSync(link, { force: true }) }
+    fs.rmSync(real, { recursive: true, force: true }) }
   // the "before" suite once per round in the main checkout, "after" in a lane's worktree of the same commit: read each
   // relative to where it ran — without --before-root every test would look missing from the worktree
   { const main = fs.mkdtempSync(path.join(os.tmpdir(), 'cmp-main-')), lane = fs.mkdtempSync(path.join(os.tmpdir(), 'cmp-lane-')), cwd0 = process.cwd()
