@@ -91,6 +91,7 @@ check(/change NOTHING in the app/.test(x.prompts['test r1 iOS runner 1']) && /ch
 check(/\/app-auditor-and-tester:fix-app/.test(x.res.nextStep) && /runs only when they run that command/.test(x.res.nextStep) && !/\bcontinue\b/.test(x.res.nextStep) && /WAIT/.test(x.res.nextStep) && x.res.report === '/p/app/.pipeline/AUDIT_REPORT.md', 'it returns the report path and the next step: wait; the fix stage is /app-auditor-and-tester:fix-app, never "continue"')
 check(/rules\/app-test\.md/.test(Object.values(x.prompts).join('\n')) && /rules\/responsive\.md/.test(Object.values(x.prompts).join('\n')) && !/skills\/(app-test|responsive)/.test(Object.values(x.prompts).join('\n')), 'the agents read the rules from rules/ — app-test and responsive are no longer commands')
 check(together(x, 'devices', 'map'), 'the map and the device setup run at the same time')
+check(x.prompts.setup.indexOf('devices claim') < x.prompts.setup.indexOf('Build the app now') && /make-room --root \. --gradle-only` — it stops this run's Gradle and Kotlin daemons now/.test(x.prompts.setup) && !/\n8\. /.test(x.prompts.setup), 'audit setup: the device lock before the build; its Gradle and Kotlin daemons stopped as it ends, not 11 minutes later')
 check(x.calls.indexOf('explore setup') < x.calls.indexOf('write b1'), 'one build for all explorers, finished before the writers run flutter test')
 check(together(x, 'explore 1', 'explore 2') && together(x, 'explore 1', 'write b1'), 'explorers on their own devices at once, while the tests are written')
 check(/Your branches: b1 \(N1\)/.test(x.prompts['explore 1']) && /Your branches: b2 \(N2\)/.test(x.prompts['explore 2']) && /baseline\/<Nn>-ios-17\.png/.test(x.prompts['explore 1']) && /baseline\/<Nn>-ios-se\.png/.test(x.prompts['explore 2']), 'each explorer has its own branches; baselines are named after the device')
@@ -255,6 +256,7 @@ show(x); check(/emulator" -accel-check/.test(x.prompts.devices) && !x.calls.some
 
 x = await sim('fix: no device → the fixes still run once, proven by widget tests', FIX, { setup: { ...FIX_SETUP, devicesClaimed: false } })
 show(x); check(x.calls.includes('plan fixes r1') && !x.calls.some((c) => c.startsWith('test setup') || c.startsWith('android setup')) && x.logs.some((l) => /no device for the fix stage/.test(l)) && /"fixSkipped":\["Devices: the shared simulators/.test(x.prompts['report + cleanup + release']) && x.res.done === false, 'fixers run, device re-runs are skipped and recorded; not done')
+check(x.prompts.setup.indexOf('devices claim') < x.prompts.setup.indexOf('Build the app now') && /make-room --root \. --gradle-only` — it stops this run's Gradle and Kotlin daemons now/.test(x.prompts.setup), 'fix setup: the device lock first, so its build\'s daemons are stopped as it ends')
 check(/set aside before the fix stage/.test(x.prompts.setup) && !/or there are uncommitted changes/.test(x.prompts.setup), 'the fix stage sets uncommitted work aside before its audit check, instead of refusing')
 
 x = await sim('fix: the code changed since the audit → refused', FIX, { setup: { ...FIX_SETUP, ready: false, reason: 'the code changed since the audit — run the audit again' } })
@@ -271,7 +273,10 @@ x = await sim('fix: two lanes in parallel → round 2 re-runs only the affected 
 })
 show(x)
 check(together(x, 'fix r1 lane1', 'fix r1 lane2'), 'the two lanes are fixed at the same time')
-check(/Your worktree: remove a leftover one[^\n]*worktrees\/fix-lane1[^\n]*-b fix-r1-lane1/.test(x.prompts['fix r1 lane1']) && /compare "<your scratchpad>\/before-lane1\.json" "<your scratchpad>\/after-lane1\.json"/.test(x.prompts['fix r1 lane1']), 'each lane fixes in its own worktree and proves no regression')
+check(/Your worktree: remove a leftover one[^\n]*worktrees\/fix-lane1[^\n]*-b fix-r1-lane1/.test(x.prompts['fix r1 lane1']) && /compare "\/p\/app\.worktrees\/before-r1\.json" "<your scratchpad>\/after-lane1\.json" --before-root "\/p\/app"/.test(x.prompts['fix r1 lane1']), 'each lane fixes in its own worktree and proves no regression against the round\'s one "before" report')
+check(/--file-reporter json:"\/p\/app\.worktrees\/before-r1\.json" --no-pub` in \/p\/app/.test(x.prompts['plan fixes r1']) && /never run it again/.test(x.prompts['fix r1 lane1']) && /never run it again/.test(x.prompts['fix r1 lane2']), 'the widget suite before a round runs once, in the planner, not once per lane')
+{ const pl = x.prompts['plan fixes r1'], i = pl.indexOf('make-room --root "/p/app"`'), j = pl.indexOf('capacity writer --max 3')
+  check(i >= 0 && j > i && !/--gradle-only/.test(pl.slice(i - 40, i + 40)) && /shut down \(memory only, nothing deleted\) while the lanes run/.test(pl), 'the planner shuts the devices down before the lanes, then sizes them — no emulator holding memory and 3 cores while no device is used') }
 check(/finding fixed <Xn> --cause "<file:line — what was wrong, in words>" --change/.test(x.prompts['fix r1 lane1']) && /never resolve it yourself/.test(x.prompts['fix r1 lane1']) && /by hand: on <ios-se\|ios-17\|ios-pro-max\|android>\[ at <content size or font scale>\]/.test(x.prompts['fix r1 lane1']), 'fixers record the cause and fix, never resolve: each fix waits for its check on a simulator')
 check(/section 5 step 8, the gaps around your fix/.test(x.prompts['fix r1 lane1']) && /found while fixing <Xn>:/.test(x.prompts['fix r1 lane1']) && /critical, major and minor alike/.test(x.prompts['fix r1 lane1']), 'each fixer looks for the same problem next to its fix and files and fixes what a test shows')
 check(/fix-r1-lane2 \(allowed: lib\/b\.dart lib\/c\.dart test\/app_auditor_and_tester\/fix_X2_test\.dart test\/app_auditor_and_tester\/fix_X3_test\.dart\)/.test(x.prompts['merge fixes r1']) && /finding reopen <Xn>/.test(x.prompts['merge fixes r1']), 'the lanes are merged each against its own files; an unmerged lane\'s findings are reopened')
@@ -303,6 +308,7 @@ show(x)
 check(/affected A1/.test(x.prompts['android setup A2']) && /--name '\\b\(N1\)\\b'/.test(x.prompts['test A2 Android runner']), 'Android round 2 runs only the tests of the changed nodes')
 check(/emu kill/.test(x.prompts['iOS cross-check setup']) && /affected A1/.test(x.prompts['iOS cross-check setup']) && /-d S1 /.test(x.prompts['test iOS cross-check']) && /broken by an Android fix/.test(x.prompts['test iOS cross-check']), 'the emulator stopped; the iPhone 17 runs only what the Android fixes touched')
 check(/affected XB/.test(x.prompts['final audit + fix']) && x.res.done === true, 'the final audit compares iOS with the cross-check; done')
+check(/on S1 \(iOS simulator S1: `xcrun simctl boot S1`/.test(x.prompts['final audit + fix']), 'the final audit boots its iPhone first — the lanes before it ran with every device shut down')
 
 x = await sim('fix: the Android lanes cannot fix the rest → no endless Android rounds', FIX, {
   'test A1 Android runner': { testsRun: 5, passed: 4, failed: 1, testsFixed: [], filed: ['X9'], blocked: [], resolved: [], ...st(1) },
@@ -431,6 +437,40 @@ x = await sim('audit: an app that declares TARGETED_DEVICE_FAMILY 2 is still pho
 check(!/\+ tabletCases/.test(x.prompts['write b1']) && !/tablet sizes/.test(x.prompts['audit report + close']), 'no {"tablets":true}: tablet sizes are never tested, whatever the project declares')
 x = await sim('audit: {"tablets":true} turns tablet sizes on', { tablets: true })
 check(/\+ tabletCases/.test(x.prompts['write b1']) && /tablet sizes \(744, 800 and 1376 points wide\)/.test(x.prompts['audit report + close']), 'an explicit {"tablets":true} is the only way tablet sizes run')
+
+// a real Android phone: only when asked for; never the emulator then; its settings saved and put back; the build's memory checked
+{
+  const PH = 'ZD2228DZJ5', phoneDev = (serial, real = true) => ({ ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: serial, ...(real ? { real: true } : {}) }, ...mem(3) })
+  const onPhone = (serial) => ({ devices: phoneDev(serial), 'android setup A1': { base: 'A1', serials: [serial], shards: [['integration_test/app_auditor_and_tester/b1_flow_test.dart']], name: '', runTests: true }, 'senior QA Android setup': { serials: [serial] } })
+  const all = (r) => Object.values(r.prompts).join('\n')
+  x = await sim('audit: phone asked for and connected → used instead of the emulator', 'phone', onPhone(PH))
+  show(x)
+  const dp = x.prompts.devices, ap = x.prompts['android setup A1'], qa = x.prompts['senior QA Android']
+  check(/devices real --sdk/.test(dp) && /Take the first one listed/.test(dp) && /phone save <that serial>/.test(dp) && /Never create, boot or use the emulator in this run/.test(dp) && !/avdmanager/.test(dp), 'the device step looks for a phone, saves its settings, and never makes or boots the emulator')
+  check(!/pipeline\.mjs"? emulator |emu kill/.test(all(x)), 'no prompt starts or kills an emulator')
+  check(/get-state/.test(ap) && /make-room --root "\/p\/app" --for android-build/.test(ap) && /untested android "the phone ZD2228DZJ5 is not connected/.test(ap), 'before the build: the phone is still connected, and the build has the memory it needs — else not tested, with why')
+  check(/the phone is never reset/.test(qa) && !/device-reset (ZD2228DZJ5|<serial>) --platform android/.test(all(x)), 'a stuck app on the phone: reinstall, never device-reset')
+  check(!/scenario 10 is not run/.test(qa), 'a cabled phone runs the no-connection scenario')
+  check(close0(x.prompts['audit report + close']).androidPhone === PH && x.res.done === true, 'the audit records which phone it used, for the fix stage')
+  check(/Android phone ZD2228DZJ5/.test(x.prompts['audit report + close']) && !/Android emulator ZD2228DZJ5/.test(all(x)), 'the report names the phone, never as an emulator')
+  check(x.logs.some((l) => /^Android device: a real phone — asked for at the start; the app is uninstalled and reinstalled on it/.test(l)), 'the run says up front what it does to the phone')
+  check(!bad(x).length, 'no undefined/NaN in any prompt (phone)')
+  x = await sim('audit: no word phone → the emulator, even with a phone plugged in', undefined)
+  check(!/devices real/.test(x.prompts.devices) && /avdmanager/.test(x.prompts.devices), 'a phone that is only plugged in (charging) is never taken')
+  x = await sim('audit: phone asked for, none connected → Android not tested, the emulator not used instead', 'phone', { devices: { ...phoneDev(''), androidSkip: 'no connected Android phone (devices real listed: [])' } })
+  check(/Android phone: no connected Android phone .* the emulator is not used instead/.test(x.prompts['audit report + close']) && x.logs.some((l) => /no Android phone was connected — the Android pass cannot run/.test(l)) && !/pipeline\.mjs"? emulator /.test(all(x)), 'a missing phone is said plainly in the report and the log; nothing falls back to the emulator')
+  x = await sim('audit: phone on Wi-Fi debugging → the no-connection scenario is not run', 'phone', onPhone('192.168.1.5:5555'))
+  check(/scenario 10 is not run: the phone is connected over Wi-Fi debugging/.test(x.prompts['senior QA Android']), 'turning Wi-Fi off never cuts the test\'s own connection')
+  x = await sim('fix: the audit used a phone → the fix stage uses that phone only', FIX, { setup: { ...FIX_SETUP, androidPhone: PH }, ...onPhone(PH) })
+  check(/Take only the one whose serial is ZD2228DZJ5/.test(x.prompts.devices) && !/avdmanager/.test(x.prompts.devices), 'the fix stage compares on the device the audit photographed')
+  x = await sim('fix: the audit used the emulator → no phone, even if asked', 'fix phone')
+  check(!/devices real/.test(x.prompts.devices) && x.logs.some((l) => /phone in the fix stage's command is not used/.test(l)), 'the fix stage never switches device')
+  const cmds = new Set()
+  for (const r of [await sim('guard sweep: phone', 'phone', onPhone(PH)), await sim('guard sweep: fix on phone', FIX, { setup: { ...FIX_SETUP, androidPhone: PH }, ...onPhone(PH) })])
+    for (const p of Object.values(r.prompts)) for (const m of p.matchAll(/`([^`\n]{3,})`/g)) cmds.add(m[1])
+  const refused = [...cmds].filter((c) => guardCheck(c)).map((c) => `${guardCheck(c)}: ${c.slice(0, 120)}`)
+  check(!refused.length, `all ${cmds.size} commands in the phone prompts pass the guard${refused.length ? ` — refused: ${refused.join(' | ')}` : ''}`)
+}
 
 let threw = false
 try { await sim('an unknown stage', { stage: 'deploy' }) } catch (e) { threw = /unknown stage "deploy"/.test(e.message) }

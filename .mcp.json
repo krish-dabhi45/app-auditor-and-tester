@@ -3,6 +3,10 @@
     "mobile-mcp": {
       "command": "npx",
       "args": ["-y", "@mobilenext/mobile-mcp@1.0.5"]
+    },
+    "android-screen": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/android-screen.mjs"]
     }
   }
 }
