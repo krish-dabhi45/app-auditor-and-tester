@@ -438,6 +438,40 @@ check(!/\+ tabletCases/.test(x.prompts['write b1']) && !/tablet sizes/.test(x.pr
 x = await sim('audit: {"tablets":true} turns tablet sizes on', { tablets: true })
 check(/\+ tabletCases/.test(x.prompts['write b1']) && /tablet sizes \(744, 800 and 1376 points wide\)/.test(x.prompts['audit report + close']), 'an explicit {"tablets":true} is the only way tablet sizes run')
 
+// a real Android phone: only when asked for; never the emulator then; its settings saved and put back; the build's memory checked
+{
+  const PH = 'ZD2228DZJ5', phoneDev = (serial, real = true) => ({ ios: { standard: 'S1', small: 'S2', large: 'S3' }, android: { standard: serial, ...(real ? { real: true } : {}) }, ...mem(3) })
+  const onPhone = (serial) => ({ devices: phoneDev(serial), 'android setup A1': { base: 'A1', serials: [serial], shards: [['integration_test/app_auditor_and_tester/b1_flow_test.dart']], name: '', runTests: true }, 'senior QA Android setup': { serials: [serial] } })
+  const all = (r) => Object.values(r.prompts).join('\n')
+  x = await sim('audit: phone asked for and connected → used instead of the emulator', 'phone', onPhone(PH))
+  show(x)
+  const dp = x.prompts.devices, ap = x.prompts['android setup A1'], qa = x.prompts['senior QA Android']
+  check(/devices real --sdk/.test(dp) && /Take the first one listed/.test(dp) && /phone save <that serial>/.test(dp) && /Never create, boot or use the emulator in this run/.test(dp) && !/avdmanager/.test(dp), 'the device step looks for a phone, saves its settings, and never makes or boots the emulator')
+  check(!/pipeline\.mjs"? emulator |emu kill/.test(all(x)), 'no prompt starts or kills an emulator')
+  check(/get-state/.test(ap) && /make-room --root "\/p\/app" --for android-build/.test(ap) && /untested android "the phone ZD2228DZJ5 is not connected/.test(ap), 'before the build: the phone is still connected, and the build has the memory it needs — else not tested, with why')
+  check(/the phone is never reset/.test(qa) && !/device-reset (ZD2228DZJ5|<serial>) --platform android/.test(all(x)), 'a stuck app on the phone: reinstall, never device-reset')
+  check(!/scenario 10 is not run/.test(qa), 'a cabled phone runs the no-connection scenario')
+  check(close0(x.prompts['audit report + close']).androidPhone === PH && x.res.done === true, 'the audit records which phone it used, for the fix stage')
+  check(/Android phone ZD2228DZJ5/.test(x.prompts['audit report + close']) && !/Android emulator ZD2228DZJ5/.test(all(x)), 'the report names the phone, never as an emulator')
+  check(x.logs.some((l) => /^Android device: a real phone — asked for at the start; the app is uninstalled and reinstalled on it/.test(l)), 'the run says up front what it does to the phone')
+  check(!bad(x).length, 'no undefined/NaN in any prompt (phone)')
+  x = await sim('audit: no word phone → the emulator, even with a phone plugged in', undefined)
+  check(!/devices real/.test(x.prompts.devices) && /avdmanager/.test(x.prompts.devices), 'a phone that is only plugged in (charging) is never taken')
+  x = await sim('audit: phone asked for, none connected → Android not tested, the emulator not used instead', 'phone', { devices: { ...phoneDev(''), androidSkip: 'no connected Android phone (devices real listed: [])' } })
+  check(/Android phone: no connected Android phone .* the emulator is not used instead/.test(x.prompts['audit report + close']) && x.logs.some((l) => /no Android phone was connected — the Android pass cannot run/.test(l)) && !/pipeline\.mjs"? emulator /.test(all(x)), 'a missing phone is said plainly in the report and the log; nothing falls back to the emulator')
+  x = await sim('audit: phone on Wi-Fi debugging → the no-connection scenario is not run', 'phone', onPhone('192.168.1.5:5555'))
+  check(/scenario 10 is not run: the phone is connected over Wi-Fi debugging/.test(x.prompts['senior QA Android']), 'turning Wi-Fi off never cuts the test\'s own connection')
+  x = await sim('fix: the audit used a phone → the fix stage uses that phone only', FIX, { setup: { ...FIX_SETUP, androidPhone: PH }, ...onPhone(PH) })
+  check(/Take only the one whose serial is ZD2228DZJ5/.test(x.prompts.devices) && !/avdmanager/.test(x.prompts.devices), 'the fix stage compares on the device the audit photographed')
+  x = await sim('fix: the audit used the emulator → no phone, even if asked', 'fix phone')
+  check(!/devices real/.test(x.prompts.devices) && x.logs.some((l) => /phone in the fix stage's command is not used/.test(l)), 'the fix stage never switches device')
+  const cmds = new Set()
+  for (const r of [await sim('guard sweep: phone', 'phone', onPhone(PH)), await sim('guard sweep: fix on phone', FIX, { setup: { ...FIX_SETUP, androidPhone: PH }, ...onPhone(PH) })])
+    for (const p of Object.values(r.prompts)) for (const m of p.matchAll(/`([^`\n]{3,})`/g)) cmds.add(m[1])
+  const refused = [...cmds].filter((c) => guardCheck(c)).map((c) => `${guardCheck(c)}: ${c.slice(0, 120)}`)
+  check(!refused.length, `all ${cmds.size} commands in the phone prompts pass the guard${refused.length ? ` — refused: ${refused.join(' | ')}` : ''}`)
+}
+
 let threw = false
 try { await sim('an unknown stage', { stage: 'deploy' }) } catch (e) { threw = /unknown stage "deploy"/.test(e.message) }
 check(threw, 'an unknown stage is refused')

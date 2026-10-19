@@ -45,11 +45,13 @@
 //   audit-report <file.json> ({devices, scenarios}) — .pipeline/AUDIT_REPORT.md, rewritten from the records on every write
 // Devices
 //   devices claim <project> | devices release <project> | devices status — one machine-wide lock on the shared simulators and emulators
+//   maestro-install — Maestro (pinned) into the plugin's own folder, for the android-screen MCP server's read_screen;
+//                              once per computer, no shell profile changed; needs Java 17 (the one the Android build uses)
 //   unblock [--root <dir>] [--flutter <flutter>] — removes the lock files that make git or flutter wait (stale index.lock,
 //                              flutter's startup lockfile) and prunes worktrees whose folder is gone: never waited for
 //   host [--root <app>] [--sdk <dir>] — this computer (os; ios = Xcode installed; androidSdk) and the app (iosProject, androidProject)
 //   freemem | freedisk [<dir>] — memory the devices can use (MB); free disk (GB)
-//   capacity <ios-sim|ios-runner|emulator|android-runner|writer> [--max <n>] [--beside <kind,…>] — how many fit now:
+//   capacity <ios-sim|ios-runner|emulator|android-runner|android-build|writer> [--max <n>] [--beside <kind,…>] — how many fit now:
 //                              (available − the reserve (1 GB; none on macOS) − what runs beside) ÷ the cost of one; eachMB with its basis
 //   make-room [--root <app>] [--gradle-only] [--for <kind>] [--sdk <dir>] — frees memory the plugin's way only, while this
 //                              run holds the device lock: its own booted devices (measuring each one's footprint first) and its
@@ -68,6 +70,7 @@ import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { find as findTools } from './configure.mjs'
+import { MAESTRO_VERSION, maestroDir } from './android-screen.mjs'
 
 const dir = () => path.resolve(process.env.PIPELINE_DIR || '.pipeline')
 const file = () => path.join(dir(), 'state.json')
@@ -249,11 +252,106 @@ const holderText = (h) => `${h.project || 'a run'} since ${h.since || '?'}${!h.p
 
 // The test devices (simulators, emulators) are shared by every project on this Mac (and with app-factory), so they are locked machine-wide.
 const deviceLock = () => path.join(process.env.APP_FACTORY_HOME || path.join(os.homedir(), '.app-factory'), 'devices.lock')
-function devices([sub, project]) {
+// `adb devices -l` lines after its header: serial, state, then key:value fields (model, device, product, transport_id…)
+export const parseAdbDevices = (text) => text.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'List of devices attached').map((l) => {
+  const [serial, state, ...rest] = l.split(/\s+/)
+  const fields = Object.fromEntries(rest.filter((x) => x.includes(':')).map((x) => { const i = x.indexOf(':'); return [x.slice(0, i), x.slice(i + 1)] }))
+  return { serial, state, model: fields.model || '' }
+})
+// A real, connected Android phone or tablet: in state "device" (not "unauthorized"/"offline"), and never one of the
+// plugin's own emulators — an emulator's serial always looks like emulator-NNNN; a real device's never does, cabled or wireless.
+export const realAndroidDevices = (text) => parseAdbDevices(text).filter((d) => d.state === 'device' && !/^emulator-\d+$/.test(d.serial))
+// devicectl lists every iPhone/iPad ever paired with this Mac, plugged in or not. connectionProperties.tunnelState is
+// "connected" only for one reachable now; CoreDevice also has "connecting", "disconnected" and "unavailable" (the
+// value seen here for paired phones that were not plugged in) — none of those can be driven.
+export const realIosDevices = (json) => (json.result?.devices || []).filter((d) => d.connectionProperties?.tunnelState === 'connected')
+  .map((d) => ({ udid: d.hardwareProperties?.udid || '', identifier: d.identifier || '', name: d.deviceProperties?.name || '' }))
+// Real devices only — never a simulator or emulator, and never one this plugin could boot itself. Android: adb, filtered
+// to a real serial. iOS (macOS only; devicectl does not exist elsewhere): its own JSON, written to a temp file because
+// `--json-output -` still prints the table instead of streaming to stdout (checked with devicectl 477.39, Xcode 26.1.1).
+function devicesReal(a) {
+  const sdk = optOf(a)('--sdk') || findTools().androidSdk
+  const android = sdk && fs.existsSync(sdkTool(sdk, 'adb')) ? realAndroidDevices(run1(sdkTool(sdk, 'adb'), ['devices', '-l'], { timeout: 15000 })) : []
+  let ios = []
+  if (MAC) {
+    const tmp = path.join(os.tmpdir(), `devicectl-${process.pid}.json`)
+    run1('xcrun', ['devicectl', 'list', 'devices', '--json-output', tmp], { timeout: 30000 })
+    try { ios = realIosDevices(JSON.parse(fs.readFileSync(tmp, 'utf8'))) } catch { /* devicectl missing, too old, or found nothing to write */ }
+    fs.rmSync(tmp, { force: true })
+  }
+  return JSON.stringify({ android, ios })
+}
+// A real phone is the user's own: the settings a run changes on it (text size, dark mode, Wi-Fi, mobile data, rotation)
+// are saved once before the first change and put back when the run releases its devices or is stopped. The file stays
+// until they are put back, so a run that died first keeps the values from before it: a later save never overwrites it.
+const phoneFile = (serial) => path.join(path.dirname(deviceLock()), `phone-${serial.replace(/[^\w.-]/g, '_')}.json`)
+// saved values → the adb commands that put them back (Wi-Fi last: over Wi-Fi debugging, turning it off cuts adb)
+export const phoneRestoreCmds = (v) => [
+  /^\d+(\.\d+)?$/.test(v.fontScale || '') ? ['shell', 'settings', 'put', 'system', 'font_scale', v.fontScale] : ['shell', 'settings', 'delete', 'system', 'font_scale'],
+  ...(/^(yes|no|auto)$/.test(v.night || '') ? [['shell', 'cmd', 'uimode', 'night', v.night]] : []),
+  ...(/^[01]$/.test(v.accel || '') ? [['shell', 'settings', 'put', 'system', 'accelerometer_rotation', v.accel]] : []),
+  ...(/^[0-3]$/.test(v.rotation || '') ? [['shell', 'settings', 'put', 'system', 'user_rotation', v.rotation]] : []),
+  ...(/^\d$/.test(v.data || '') ? [['shell', 'svc', 'data', v.data === '0' ? 'disable' : 'enable']] : []),
+  ...(/^\d$/.test(v.wifi || '') ? [['shell', 'svc', 'wifi', v.wifi === '0' ? 'disable' : 'enable']] : []),
+]
+const phoneUp = (adb, serial) => run1(adb, ['-s', serial, 'get-state'], { timeout: 15000 }).trim() === 'device'
+function restorePhone(adb, serial) {
+  const f = phoneFile(serial)
+  if (!fs.existsSync(f)) return `${serial}: no saved settings`
+  if (!phoneUp(adb, serial)) return `${serial} is not connected — its settings stay saved in ${f} and are put back the next time devices are released with it connected`
+  const v = JSON.parse(fs.readFileSync(f, 'utf8'))
+  for (const c of phoneRestoreCmds(v)) run1(adb, ['-s', serial, ...c], { timeout: 15000 })
+  fs.rmSync(f, { force: true })
+  return `${serial}: settings put back (font_scale ${v.fontScale}, night ${v.night || '?'}, Wi-Fi ${v.wifi}, mobile data ${v.data}, auto-rotate ${v.accel}, rotation ${v.rotation})`
+}
+// every phone with saved settings: at `devices release` and at `stop`
+function restorePhones(sdk) {
+  if (!sdk || process.env.APP_FACTORY_NO_DEVICES === '1') return []
+  let files = []
+  try { files = fs.readdirSync(path.dirname(deviceLock())).filter((n) => /^phone-.+\.json$/.test(n)) } catch { return [] }
+  return files.map((n) => { try { return restorePhone(sdkTool(sdk, 'adb'), JSON.parse(fs.readFileSync(path.join(path.dirname(deviceLock()), n), 'utf8')).serial) } catch (e) { return `${n}: not restored (${e.message})` } })
+}
+function phoneCmd(a) {
+  const [sub, serial] = a, sdk = optOf(a)('--sdk') || findTools().androidSdk
+  if (!['save', 'restore'].includes(sub) || !serial || serial.startsWith('--')) throw new Error('phone save|restore <serial> [--sdk <dir>]')
+  if (/^emulator-\d+$/.test(serial)) throw new Error(`${serial} is an emulator — phone save/restore is for a real phone only`)
+  if (!sdk) throw new Error('no Android SDK found — pass --sdk')
+  const adb = sdkTool(sdk, 'adb'), f = phoneFile(serial)
+  if (sub === 'restore') return restorePhone(adb, serial)
+  if (fs.existsSync(f)) return `${serial}: kept the settings saved before an earlier run that did not put them back — they are put back at release`
+  if (!phoneUp(adb, serial)) throw new Error(`${serial} is not connected (adb get-state is not "device") — record it with untested android and go on without it`)
+  const sh = (...x) => run1(adb, ['-s', serial, 'shell', ...x], { timeout: 15000 }).trim()
+  const v = { serial, fontScale: sh('settings', 'get', 'system', 'font_scale'), night: (sh('cmd', 'uimode', 'night').match(/:\s*(\w+)/) || [])[1] || '',
+    wifi: sh('settings', 'get', 'global', 'wifi_on'), data: sh('settings', 'get', 'global', 'mobile_data'), accel: sh('settings', 'get', 'system', 'accelerometer_rotation'), rotation: sh('settings', 'get', 'system', 'user_rotation') }
+  fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v))
+  return `${serial}: settings saved before the run changes any (${JSON.stringify(v)}) — put back at release or stop`
+}
+// Maestro, pinned to the version measured, unpacked into the plugin's own folder (a user's own Maestro is never
+// touched, and no shell profile is changed — its own installer appends to .zshrc/.bashrc). The release zip holds
+// maestro/bin and maestro/lib; it is unpacked beside the target and renamed in, so a failed download leaves nothing.
+function maestroInstall() {
+  const dir = maestroDir(), win = process.platform === 'win32', bin = path.join(dir, 'bin', win ? 'maestro.bat' : 'maestro')
+  if (fs.existsSync(bin)) return `Maestro ${MAESTRO_VERSION} is installed: ${bin}`
+  const java = findTools().javaHome
+  if (!java) throw new Error('no Java 17 found (JAVA_HOME, or Homebrew openjdk@17 on macOS) — Maestro needs it, as the Android build does: install it and run maestro-install again')
+  const tmp = `${dir}.part`, zip = `${tmp}.zip`, url = `https://github.com/mobile-dev-inc/maestro/releases/download/cli-${MAESTRO_VERSION}/maestro.zip`
+  fs.rmSync(tmp, { recursive: true, force: true }); fs.mkdirSync(tmp, { recursive: true })
+  try {
+    execFileSync('curl', ['-fsSL', '--retry', '2', '-o', zip, url], { stdio: 'ignore', timeout: 600000 })
+    if (win) execFileSync('tar', ['-xf', zip, '-C', tmp], { stdio: 'ignore', timeout: 300000 })
+    else execFileSync('unzip', ['-qo', zip, '-d', tmp], { stdio: 'ignore', timeout: 300000 })
+    if (!fs.existsSync(path.join(tmp, 'maestro', 'bin'))) throw new Error('the download has no maestro/bin')
+    fs.renameSync(path.join(tmp, 'maestro'), dir)
+  } catch (e) { throw new Error(`Maestro ${MAESTRO_VERSION} not installed: ${e.message.split('\n')[0]} (${url})`) } finally { fs.rmSync(tmp, { recursive: true, force: true }); fs.rmSync(zip, { force: true }) }
+  if (!win) fs.chmodSync(bin, 0o755)
+  return `Maestro ${MAESTRO_VERSION} installed: ${bin} (Java ${java})`
+}
+function devices([sub, project, ...rest]) {
+  if (sub === 'real') return devicesReal([project, ...rest].filter(Boolean))
   const f = deviceLock()
   const holder = () => lockInfo(f)
   if (sub === 'status') { const h = holder(); return h ? `in use by ${holderText(h)}${h.pid && pidAlive(h.pid) === false ? ' (exited: the next claim takes it over)' : ''}` : 'free' }
-  if (!['claim', 'release'].includes(sub) || !project) throw new Error('devices claim <project> | devices release <project> | devices status')
+  if (!['claim', 'release'].includes(sub) || !project) throw new Error('devices claim <project> | devices release <project> | devices status | devices real [--sdk <dir>]')
   const me = path.resolve(project)
   if (sub === 'claim') {
     const info = { project: me, since: now(), pid: claudePid() }
@@ -265,7 +363,7 @@ function devices([sub, project]) {
   const h = holder()
   if (h && h.project !== me) throw new Error(`devices are held by ${h.project}, not ${me} — not released`)
   fs.rmSync(f, { force: true })
-  return `devices released by ${me}`
+  return [`devices released by ${me}`, ...restorePhones(findTools().androidSdk)].join('\n')
 }
 
 // git without a shell — the same on macOS, Linux and Windows (cmd.exe would keep quotes literally)
@@ -321,7 +419,7 @@ function stopRun(a) {
   const heldDevices = Boolean(h && h.project && path.resolve(h.project) === project)
   const lines = []
   // stopping devices can take minutes: done outside the write lock, which other writers take over after 30 s
-  if (heldDevices) { lines.push(...stopDevices(opt('--sdk') || findTools().androidSdk)); fs.rmSync(f, { force: true }); lines.push('device lock released') }
+  if (heldDevices) { lines.push(...stopDevices(opt('--sdk') || findTools().androidSdk), ...restorePhones(opt('--sdk') || findTools().androidSdk)); fs.rmSync(f, { force: true }); lines.push('device lock released') }
   else lines.push(h ? `devices left alone — they are held by ${h.project}` : 'devices were not held by this run')
   locked(() => {
     const s = load(), last = (s.timing || []).at(-1)
@@ -1071,6 +1169,9 @@ function answerDialog(adb, dev, app) {
   const log = run1(adb, ['-s', dev, 'logcat', '-d', '-t', '3000', 'ActivityManager:E', 'AndroidRuntime:E', '*:S'], { timeout: 30000 }).split('\n').map((l) => l.trim())
     .filter((l) => /ANR in |Reason: |FATAL EXCEPTION|Process: /.test(l)).slice(-6)
   const button = d.kind === 'not responding' ? ['android:id/aerr_wait', 'Wait'] : ['android:id/aerr_close', 'Close app']
+  // uiautomator dump is killed (exit 137) while Maestro's driver holds Android's one UiAutomation connection (seen on a
+  // Moto e22s): stop it first — android-screen starts it again on its next read_screen
+  run1(adb, ['-s', dev, 'shell', 'am', 'force-stop', 'dev.mobile.maestro'], { timeout: 15000 })
   const xy = buttonCenter(run1(adb, ['-s', dev, 'shell', 'uiautomator dump /sdcard/af-dialog.xml >/dev/null 2>&1; cat /sdcard/af-dialog.xml'], { timeout: 30000 }), button[0])
   if (xy) run1(adb, ['-s', dev, 'shell', 'input', 'tap', String(xy[0]), String(xy[1])], { timeout: 15000 })
   // up to 15 s: on a slow emulator a closed "has stopped" dialog took over 5 s to go (CI, 2 cores)
@@ -1380,14 +1481,17 @@ const runPeak = (kind, est, how) => { const xs = learned()[kind]; return Array.i
 // An Android test run's build can grow its Gradle and Kotlin daemons to the caps the plugin gives them (GRADLE_CAP).
 export function cost(kind) {
   const sim = () => device('ios-sim', EST['ios-sim']), emu = () => device('emulator', EMU_RAM_MB + EST.emulatorOverhead)
+  const androidRun = () => runPeak('android-run', heapMB(GRADLE_CAP.gradle) + heapMB(GRADLE_CAP.kotlin) + EST.flutterTool, 'Gradle and Kotlin at the plugin\'s caps and the flutter tool, until measured')
   const parts = {
     'ios-sim': () => [['the simulator', sim()]],
     'ios-runner': () => [['the simulator', sim()], ['its test run', runPeak('ios-run', EST.iosRun, 'estimated')]],
     emulator: () => [['the emulator', emu()]],
-    'android-runner': () => [['the emulator', emu()], ['its test run', runPeak('android-run', heapMB(GRADLE_CAP.gradle) + heapMB(GRADLE_CAP.kotlin) + EST.flutterTool, 'Gradle and Kotlin at the plugin\'s caps and the flutter tool, until measured')]],
+    'android-runner': () => [['the emulator', emu()], ['its test run', androidRun()]],
+    // a real phone takes none of this computer's memory: only the build and test run on this side count
+    'android-build': () => [['the Android build and test run', androidRun()]],
     writer: () => [['a test writer or fixer', { mb: EST.writer, how: 'estimated' }]],
   }[kind]
-  if (!parts) throw new Error(`no such kind: ${kind} — ios-sim, ios-runner, emulator, android-runner or writer`)
+  if (!parts) throw new Error(`no such kind: ${kind} — ios-sim, ios-runner, emulator, android-runner, android-build or writer`)
   const p = parts()
   return { mb: p.reduce((t, [, x]) => t + x.mb, 0), basis: p.map(([what, x]) => `${what} ${x.mb} MB (${x.how})`).join(' + ') }
 }
@@ -1655,6 +1759,7 @@ function deviceReset(a) {
     return `reset ${d.name} (${dev}): ${killed.length} process(es) driving it stopped (flutter, xcodebuild, xctest, mobilecli), shut down, erased (its apps, data, caches and temp files removed), booted; ${mem()} — reinstall happens on the next flutter test; for mobile-mcp run npx -y mobilecli agent install --device ${dev}`
   }
   if (!sdk) throw new Error('no Android SDK found — pass --sdk')
+  if (!/^emulator-\d+$/.test(dev)) throw new Error(`${dev} is a real phone: it is never reset, erased or rebooted. Instead: \`adb -s ${dev} get-state\` — not "device" → the phone is gone: untested android "the phone ${dev} disconnected", go on without it; "device" → reinstall the app on it (uninstall, install, launch) and redo once; stuck a third time → the hang finding`)
   const avd = avdOf(sdk, dev); if (!avd.startsWith('af-')) throw new Error(`${dev} (${avd || 'unknown'}) is not one of the plugin's emulators (af-*) — never reset a user's device`)
   const killed = killFlutterFor(dev, true), adb = sdkTool(sdk, 'adb'), quick = { timeout: 15000 }
   if (app) run1(adb, ['-s', dev, 'shell', 'am', 'force-stop', app], quick)
@@ -1716,6 +1821,8 @@ function run([cmd, ...a]) {
   if (cmd === 'layout-lint') return layoutLintCmd(a[0] === '--root' ? path.resolve(a[1]) : process.cwd())
   if (cmd === 'scope') return scope(a)
   if (cmd === 'devices') return devices(a)
+  if (cmd === 'phone') return phoneCmd(a)
+  if (cmd === 'maestro-install') return maestroInstall()
   if (cmd === 'cleanup') return cleanup(a)
   if (cmd === 'stop') return stopRun(a)
   if (cmd === 'resume') return resumeRun(a)
@@ -2934,6 +3041,25 @@ function selftest() {
   assert.throws(() => run(['wait-app', 'emulator-5554', '--platform', 'android']), /wait-app <udid\|serial> --platform ios\|android --app <id>/)
   assert.equal(whose('com.example.app', 'com.example.app'), 'app'); assert.equal(whose('com.example.app:remote', 'com.example.app'), 'app')
   assert.equal(whose('com.android.systemui', 'com.example.app'), 'other'); assert.equal(whose('com.example.application', 'com.example.app'), 'other')
+  // a real, connected phone or tablet — never the plugin's own emulator-NNNN serial, and never one that is offline/unauthorized
+  assert.deepEqual(realAndroidDevices('List of devices attached\n0a388e93\tdevice usb:1-1 product:razor model:Nexus_7 device:flo\nemulator-5554\tdevice product:sdk_gphone64_arm64 model:sdk_gphone64_arm64\n192.168.1.5:5555\tunauthorized\n'),
+    [{ serial: '0a388e93', state: 'device', model: 'Nexus_7' }], 'the emulator and the unauthorized Wi-Fi phone are both left out')
+  assert.deepEqual(realAndroidDevices('List of devices attached\n'), [], 'no devices attached')
+  // an iPhone/iPad devicectl has ever paired with, but is not plugged in or on the same network right now, is left out —
+  // only connectionProperties.tunnelState decides that, the same value its own printed "State" column uses
+  assert.deepEqual(realIosDevices({ result: { devices: [
+    { identifier: 'A', connectionProperties: { tunnelState: 'unavailable' }, hardwareProperties: { udid: 'U-A' }, deviceProperties: { name: 'Paired, unplugged' } },
+    { identifier: 'B', connectionProperties: { tunnelState: 'connected' }, hardwareProperties: { udid: 'U-B' }, deviceProperties: { name: 'Plugged in' } },
+    { identifier: 'C', connectionProperties: { tunnelState: 'disconnected' }, hardwareProperties: { udid: 'U-C' }, deviceProperties: { name: 'On Wi-Fi, tunnel down' } },
+  ] } }), [{ udid: 'U-B', identifier: 'B', name: 'Plugged in' }], 'only a connected tunnel can be driven')
+  // a phone's own settings go back exactly as saved; Wi-Fi last, so a Wi-Fi-debugging link is cut only by the user's own state
+  assert.deepEqual(phoneRestoreCmds({ fontScale: '1.15', night: 'no', wifi: '1', data: '0', accel: '1', rotation: '0' }), [
+    ['shell', 'settings', 'put', 'system', 'font_scale', '1.15'], ['shell', 'cmd', 'uimode', 'night', 'no'], ['shell', 'settings', 'put', 'system', 'accelerometer_rotation', '1'],
+    ['shell', 'settings', 'put', 'system', 'user_rotation', '0'], ['shell', 'svc', 'data', 'disable'], ['shell', 'svc', 'wifi', 'enable']])
+  assert.deepEqual(phoneRestoreCmds({ fontScale: 'null', night: '', wifi: 'null', data: '', accel: '', rotation: '' }), [['shell', 'settings', 'delete', 'system', 'font_scale']], 'a value the phone never had is not invented')
+  assert.equal(cost('android-build').mb, cost('android-runner').mb - cost('emulator').mb, 'beside a real phone only the build counts')
+  assert.throws(() => run(['device-reset', 'ZD2228DZJ5', '--platform', 'android', '--sdk', '/nonexistent']), /real phone: it is never reset/)
+  assert.throws(() => run(['phone', 'save', 'emulator-5554', '--sdk', '/x']), /is an emulator/)
   // the AVD's system image, as sdkmanager names it — an older AVD from the Play Store image is made again
   assert.equal(avdImageOf('hw.cpu.ncore=2\nimage.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n'), 'system-images;android-35;google_apis_playstore;x86_64')
   assert.equal(avdImageOf('image.sysdir.1 = system-images\\android-35\\google_apis\\x86_64\\\r\n'), 'system-images;android-35;google_apis;x86_64'); assert.equal(avdImageOf('hw.lcd.density=420'), '')
@@ -2962,8 +3088,10 @@ const direct = process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLTo
 if (direct) try {
   const argv = process.argv.slice(2)
   // Device commands never write state and can take minutes (device-reset waits for a boot): outside the write lock,
-  // which other writers take over after 30 s.
-  console.log(argv[0] === 'selftest' ? selftest() : ['stale', 'probe', 'wait-app', 'app-restart', 'device-reset', 'emulator', 'settle', 'avd-image', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock'].includes(argv[0]) ? run(argv) : locked(() => run(argv)))
+  // which other writers take over after 30 s. `devices real` only reads adb/devicectl, never the device lock itself
+  // (unlike claim/release/status), so it is read-only the same way.
+  const unlocked = ['stale', 'probe', 'wait-app', 'app-restart', 'device-reset', 'emulator', 'settle', 'avd-image', 'make-room', 'capacity', 'stop', 'cleanup', 'unblock', 'phone', 'maestro-install'].includes(argv[0]) || (argv[0] === 'devices' && argv[1] === 'real')
+  console.log(argv[0] === 'selftest' ? selftest() : unlocked ? run(argv) : locked(() => run(argv)))
 } catch (e) {
   console.error(`pipeline: ${e.message}`)
   process.exit(1)
