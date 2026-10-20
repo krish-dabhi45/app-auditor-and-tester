@@ -329,6 +329,14 @@ function phoneCmd(a) {
 // Maestro, pinned to the version measured, unpacked into the plugin's own folder (a user's own Maestro is never
 // touched, and no shell profile is changed — its own installer appends to .zshrc/.bashrc). The release zip holds
 // maestro/bin and maestro/lib; it is unpacked beside the target and renamed in, so a failed download leaves nothing.
+// SHA-256 of github.com/mobile-dev-inc/maestro/releases/download/cli-2.11.0/maestro.zip, taken 2026-10-20 (314,886,578
+// bytes; its maestro-cli-2.11.0.jar matched the copy tested on the Moto): a download that differs is refused, not run
+export const MAESTRO_ZIP_SHA256 = '5384593cb4e7a106489e75a821d157dd43f4e438df6bc308b72e82c685e1283a'
+export function sha256File(f) {
+  const h = crypto.createHash('sha256'), fd = fs.openSync(f, 'r'), b = Buffer.alloc(1 << 20)
+  try { for (let n; (n = fs.readSync(fd, b, 0, b.length, null)) > 0;) h.update(b.subarray(0, n)) } finally { fs.closeSync(fd) }
+  return h.digest('hex')
+}
 function maestroInstall() {
   const dir = maestroDir(), win = process.platform === 'win32', bin = path.join(dir, 'bin', win ? 'maestro.bat' : 'maestro')
   if (fs.existsSync(bin)) return `Maestro ${MAESTRO_VERSION} is installed: ${bin}`
@@ -338,6 +346,8 @@ function maestroInstall() {
   fs.rmSync(tmp, { recursive: true, force: true }); fs.mkdirSync(tmp, { recursive: true })
   try {
     execFileSync('curl', ['-fsSL', '--retry', '2', '-o', zip, url], { stdio: 'ignore', timeout: 600000 })
+    const got = sha256File(zip)
+    if (got !== MAESTRO_ZIP_SHA256) throw new Error(`the download is not the release this plugin was tested with (SHA-256 ${got}, expected ${MAESTRO_ZIP_SHA256}) — nothing installed`)
     if (win) execFileSync('tar', ['-xf', zip, '-C', tmp], { stdio: 'ignore', timeout: 300000 })
     else execFileSync('unzip', ['-qo', zip, '-d', tmp], { stdio: 'ignore', timeout: 300000 })
     if (!fs.existsSync(path.join(tmp, 'maestro', 'bin'))) throw new Error('the download has no maestro/bin')
@@ -2797,6 +2807,10 @@ function selftest() {
       assert.throws(() => run(['compare', path.join(main, 'before.json'), 'after.json', '--before-root', main]), /REGRESSIONS \(1\)[^]*N1 a — failed/, 'and still finds a real one')
     } finally { process.chdir(cwd0) } }
 
+  // the Maestro download check reads the file in pieces (the zip is 314 MB) and gives the standard SHA-256
+  { const f = path.join(os.tmpdir(), `sha-${process.pid}`); fs.writeFileSync(f, 'abc')
+    try { assert.equal(sha256File(f), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') } finally { fs.rmSync(f) }
+    assert.match(MAESTRO_ZIP_SHA256, /^[0-9a-f]{64}$/) }
   // locks: the holder is the Claude Code process; a lock whose process exited is taken over, a live one never
   assert.equal(pidAlive(deadPid), false); assert.equal(pidAlive(process.pid), true)
   const fakePs = { 50: '40 /bin/zsh', 40: '30 /Users/x/.vscode/extensions/anthropic.claude-code-2.1.283/resources/native-binary/claude', 30: '1 /Applications/Code' }

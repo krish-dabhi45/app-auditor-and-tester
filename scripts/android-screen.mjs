@@ -90,8 +90,12 @@ function freeUiAutomation(serial) {
 // child still current replaces it, and a device is freed once per dead child — a second read never kills the child
 // the first just started (seen on the Moto with two reads at once: child #2 killed 0.3 s after its start), and never
 // stops the driver that child is starting on the same device.
-export function makeReader(start, free) {
-  let child = null
+// Idle: no read for IDLE_MS → the Maestro process (175 MB on this Mac, measured) and its driver on the device are
+// stopped; the next read starts them again (13–17 s on the Moto). The plugin's memory checks never count Maestro, so it
+// must not stay up through the builds and test runs that follow a by-hand phase.
+export const IDLE_MS = 120000
+export function makeReader(start, free, idleMs = IDLE_MS) {
+  let child = null, active = 0, idle = null
   const used = new Set(), freedFor = new Map()
   const once = async (serial) => {
     if (!child || child.dead) child = start()
@@ -102,6 +106,10 @@ export function makeReader(start, free) {
     return { c, ok: !r.error && !r.result?.isError, text }
   }
   async function read(serial) {
+    clearTimeout(idle); active++
+    try { return await read1(serial) } finally { if (--active === 0) { idle = setTimeout(close, idleMs); idle.unref?.() } }
+  }
+  async function read1(serial) {
     // first read on a device: clear whatever holds UiAutomation first — with mobilecli's DeviceServer up, Maestro spent
     // ~30 s failing to start before the restart below (a 44.8 s first read on the Moto)
     if (!used.has(serial)) { used.add(serial); free(serial) }
@@ -115,7 +123,7 @@ export function makeReader(start, free) {
     return r.ok ? { ok: true, text: `(Maestro's driver had stopped — restarted in ${Math.round((Date.now() - s) / 1000)} s)\n` + flatten(r.text, serial) } : r
   }
   // the driver outlives `maestro mcp` on the device (seen on the Moto): stopped, so the device is left as it was found
-  const close = () => { child?.kill(); for (const x of used) free(x) }
+  const close = () => { clearTimeout(idle); child?.kill(); child = null; for (const x of used) free(x) }
   return { read, close }
 }
 
@@ -200,6 +208,15 @@ async function selftest() {
   // an unplugged phone: one try, no restart
   f = fake(() => ({ result: { isError: true, content: [{ text: 'Failed to inspect screen: Device with id X is not connected' }] } })); rs = await f.reader.read('X')
   assert.deepEqual([rs.ok, f.log.started, f.log.killed], [false, 1, []])
+  // idle: no read for idleMs → the child stopped and the device freed; the next read starts a new one
+  { const lg = { started: 0, killed: [], freed: [] }
+    const st = () => { const c = { n: ++lg.started, dead: false, ready: Promise.resolve() }; c.kill = () => { lg.killed.push(c.n); c.dead = true }; c.rpc = () => new Promise((res) => setTimeout(() => res(OK), 5)); return c }
+    const rd = makeReader(st, (x) => lg.freed.push(x), 30)
+    await rd.read('X'); await new Promise((r) => setTimeout(r, 10)); await rd.read('X')
+    assert.deepEqual([lg.started, lg.killed], [1, []], 'reads closer together than idle keep one child')
+    await new Promise((r) => setTimeout(r, 60))
+    assert.deepEqual([lg.killed, lg.freed], [[1], ['X', 'X']], 'idle: the child stopped, the device freed')
+    await rd.read('X'); assert.equal(lg.started, 2, 'the next read starts a new child'); rd.close() }
   // close: the child stopped and every device used freed
   f = fake(() => OK); await f.reader.read('X'); f.reader.close()
   assert.deepEqual([f.log.killed, f.log.freed], [[1], ['X', 'X']])
