@@ -1,0 +1,2 @@
+selftest ok — 77 blocked, 36 allowed
+exit 0

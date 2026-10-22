@@ -1,0 +1,5 @@
+warning: in the working copy of 'lib/ui/v.dart', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/app_auditor_and_tester/calc_test.dart', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'lib/ui/v.dart', LF will be replaced by CRLF the next time Git touches it
+selftest ok
+exit 0

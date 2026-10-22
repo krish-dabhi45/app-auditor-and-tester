@@ -1,0 +1,52 @@
+00:00 +0: loading /home/runner/work/_temp/tpl/test/app_auditor_and_tester/template_check_test.dart
+00:00 +0: text x3 only on the iPhone cases: Android's largest font size is x2
+00:00 +1: good screen fits compact 320x568 at every text size it has
+00:01 +2: good screen fits iPhone SE 375x667 at every text size it has
+00:01 +3: good screen fits iPhone 17 Pro 402x874 at every text size it has
+00:01 +4: good screen fits Android 411x914 at every text size it has
+00:02 +5: good screen fits iPhone 17 Pro Max 440x956 at every text size it has
+00:02 +6: fixed-width row overflows the smallest phone
+00:02 +7: text in a fixed-height box is cut off
+00:02 +8: a button pinned to the bottom without SafeArea sits under the home indicator
+00:02 +9: two buttons that partly cover each other
+00:02 +10: a screen reached by navigating, then resized
+00:03 +11: small tap targets are reported, not failed
+00:03 +12: correct: Save in bottomNavigationBar, keyboard open on compact 320x568
+00:03 +13: correct: Save in bottomNavigationBar, keyboard open on iPhone SE 375x667
+00:03 +14: correct: Save in bottomNavigationBar, keyboard open on iPhone 17 Pro 402x874
+00:03 +15: correct: Save in bottomNavigationBar, keyboard open on iPhone 17 Pro Max 440x956
+00:03 +16: correct: pinned SliverAppBar over a list on compact 320x568
+00:03 +17: correct: pinned SliverAppBar over a list on iPhone SE 375x667
+00:04 +18: correct: pinned SliverAppBar over a list on iPhone 17 Pro 402x874
+00:04 +19: correct: pinned SliverAppBar over a list on iPhone 17 Pro Max 440x956
+00:04 +20: correct: SliverAppBar not pinned on compact 320x568
+00:04 +21: correct: SliverAppBar not pinned on iPhone SE 375x667
+00:04 +22: correct: SliverAppBar not pinned on iPhone 17 Pro 402x874
+00:05 +23: correct: SliverAppBar not pinned on iPhone 17 Pro Max 440x956
+00:05 +24: correct: FAB over a list on compact 320x568
+00:05 +25: correct: FAB over a list on iPhone SE 375x667
+00:05 +26: correct: FAB over a list on iPhone 17 Pro 402x874
+00:05 +27: correct: FAB over a list on iPhone 17 Pro Max 440x956
+00:05 +28: correct: BottomNavigationBar with app bar actions on compact 320x568
+00:06 +29: correct: BottomNavigationBar with app bar actions on iPhone SE 375x667
+00:06 +30: correct: BottomNavigationBar with app bar actions on iPhone 17 Pro 402x874
+00:06 +31: correct: BottomNavigationBar with app bar actions on iPhone 17 Pro Max 440x956
+00:06 +32: correct: tabs with the keyboard open on compact 320x568
+00:06 +33: correct: tabs with the keyboard open on iPhone SE 375x667
+00:06 +34: correct: tabs with the keyboard open on iPhone 17 Pro 402x874
+00:06 +35: correct: tabs with the keyboard open on iPhone 17 Pro Max 440x956
+00:06 +36: correct: FAB and BottomNavigationBar over a list on compact 320x568
+00:06 +37: correct: FAB and BottomNavigationBar over a list on iPhone SE 375x667
+00:06 +38: correct: FAB and BottomNavigationBar over a list on iPhone 17 Pro 402x874
+00:07 +39: correct: FAB and BottomNavigationBar over a list on iPhone 17 Pro Max 440x956
+00:07 +40: correct: TextField with a suffix icon on compact 320x568
+00:07 +41: correct: TextField with a suffix icon on iPhone SE 375x667
+00:07 +42: correct: TextField with a suffix icon on iPhone 17 Pro 402x874
+00:07 +43: correct: TextField with a suffix icon on iPhone 17 Pro Max 440x956
+00:07 +44: correct: a list of 100 rows on compact 320x568
+00:07 +45: correct: a list of 100 rows on iPhone SE 375x667
+00:07 +46: correct: a list of 100 rows on iPhone 17 Pro 402x874
+00:07 +47: correct: a list of 100 rows on iPhone 17 Pro Max 440x956
+00:07 +48: a button drawn under the status bar (no SafeArea, no AppBar) fails
+00:07 +49: a field under the keyboard fails
+00:07 +50: All tests passed!

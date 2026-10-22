@@ -1,0 +1,28 @@
+{
+  "os": "linux",
+  "arch": "x64",
+  "node": "v22.23.4",
+  "totalMB": 7938,
+  "limitMB": 1024,
+  "results": [
+    {
+      "name": "in a container: never more than its memory limit",
+      "ok": true,
+      "detail": {
+        "availableMB": 1013,
+        "limitMB": 1024
+      }
+    },
+    {
+      "name": "the figure drops by about 341 MB while a process holds 341 MB, and comes back after",
+      "ok": true,
+      "detail": {
+        "beforeMB": 1013,
+        "duringMB": 663,
+        "afterMB": 1013,
+        "heldMB": 341
+      }
+    }
+  ],
+  "ok": true
+}

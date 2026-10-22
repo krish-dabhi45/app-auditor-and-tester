@@ -1,0 +1,347 @@
+
+## audit (no input): the whole audit, nothing fixed
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: starts with setup, ends with the report and close
+   ok: the audit plans, fixes, merges and finalizes nothing
+   ok: every agent is told the audit changes nothing in the app
+   ok: it returns the report path and the next step: wait; the fix stage is /app-auditor-and-tester:fix-app, never "continue"
+   ok: the agents read the rules from rules/ — app-test and responsive are no longer commands
+   ok: the map and the device setup run at the same time
+   ok: audit setup: the device lock before the build; its Gradle and Kotlin daemons stopped as it ends, not 11 minutes later
+   ok: one build for all explorers, finished before the writers run flutter test
+   ok: explorers on their own devices at once, while the tests are written
+   ok: each explorer has its own branches; baselines are named after the device
+   ok: the tests gate waits for the writers and the explorers
+   ok: writers record each result; every finding has a kind and a plain-words impact
+   ok: three iOS runners at once, with the test-quality probes
+   ok: the probes break code only in their worktree; only their test files are merged
+   ok: every runner records each test case's result on its device
+   ok: the iOS senior QA testers at once, with the layout suspects
+   ok: the ten scenarios are split over the three iPhones (6 on each, 10 on Android)
+   ok: largest text size: iPhone SE and Android
+   ok: iOS first, then Android: every flow test, then what Android does differently
+   ok: simulators stay booted through the iOS phase, the emulator through the Android phase
+   ok: by hand the app is closed and reopened; a defect is confirmed on a fresh install
+   ok: every device agent gets the scripted stuck ladder for its own device
+   ok: the close records what the fix stage needs: the bases and the baseline devices
+   ok: the report lists the devices and only the scenarios that ran
+   ok: the audit is recorded, leftovers cleaned, the devices kept, the run paused and released
+   ok: setup refuses uncommitted user work and starts the audit clock
+   ok: setup logs init's own continue-or-clear decision instead of silently trusting or discarding old state
+   ok: audit setup builds the app itself without asking; a failed build is unblocked, cleaned and rebuilt once, and never stops the run
+   ok: a missing CocoaPods (then put on PATH), unaccepted SDK license, or missing SDK package is installed on the spot, with JAVA_HOME set
+   ok: a tool that cannot be installed is "not tested here"; only an error in the app's own code is a build finding
+   ok: setup records the baseline commit the next start compares the app's code with
+   ok: every agent is told to self-install a missing tool rather than stop or ask, with Xcode named as the one honest exception
+   ok: a missing Android system image is installed before the run gives up on Android
+   ok: uncommitted work is set aside (stashed), never refused or deleted; busy devices never stop setup
+   ok: every agent unblocks locks instead of waiting, and goes on without a device that is not found
+   ok: nothing skipped and nothing stashed is recorded as such
+   ok: the app ids and the installed app come from the build
+   ok: no undefined/NaN in any prompt 
+
+## audit: uncommitted changes → set aside, the audit runs; the report says how to restore them
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: the run goes on; the stash and its restore command reach the report
+
+## audit: the app does not build for iOS → the audit goes on with Android
+setup | map | devices | explore setup | explore 1 | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=3
+   ok: no iOS step runs; Android, the report and the skip reason do
+   ok: explore runs on Android; no iPhone is set up
+
+## audit: neither platform builds → tree and widget tests still run, report written
+setup | map | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | audit report + close
+→ stage=audit done=true maxParallel=2
+   ok: no device work; everything else runs and the report says why
+
+## audit: devices busy → goes on without devices
+setup | map | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | audit report + close
+→ stage=audit done=true maxParallel=2
+   ok: nothing waits for the devices; the report says device testing did not run and why
+
+## audit: the iPhone SE simulator cannot be made → goes on with the other iPhones
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: two runners, the missing size is in the report
+
+## audit: setup dies → the locks it may hold are released
+setup | release
+→ stage=audit done=false maxParallel=1
+   ok: a dead setup leaves no lock behind
+
+## audit: no tree → locks released, stops
+setup | map | devices | release
+→ stage=audit done=false maxParallel=2
+   ok: releases the locks and stops before exploring
+
+## audit: five branches, three writers fit → three at a time
+setup | map | devices | explore setup | explore 1 | explore 2 | explore 3 | write b1 | write b2 | write b3 | write b4 | write b5 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=6
+   ok: three writers fit: all five branches get tests, three at a time
+
+## audit: memory for five writers → all five at once (no fixed cap)
+setup | map | devices | explore setup | explore 1 | explore 2 | explore 3 | write b1 | write b2 | write b3 | write b4 | write b5 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=8
+   ok: five writers fit → five at once: no fixed limit of three
+
+## audit: low memory with the devices up → one writer at a time
+setup | map | devices | explore setup | explore 1 | explore 2 | explore 3 | write b1 | write b2 | write b3 | write b4 | write b5 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: not even one fits with 1 GB kept free: the writers still run, one at a time
+   ok: explore setup asks the script how many writers fit, with the devices up
+
+## fix: low memory → the lanes are fixed one at a time
+setup | devices | plan fixes r1 | fix r1 lane1 | fix r1 lane2 | merge fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: both lanes are fixed, never at the same time
+   ok: Linux: the emulator is started, settled and gated only through pipeline.mjs emulator — no emulator command line left to the agent
+   ok: Android: one flow test file per command (each within the 10-minute limit, stale read between files), the files from shard 1
+   ok: Android: the system dialog is answered by probe, never tapped by the agent (Android prompts only)
+   ok: the emulator is made from the google_apis image (no Play Store), and an older af-standard is made again
+   ok: every flutter command runs at low priority (nice -n 10)
+   ok: Android builds and device tests run with Gradle capped, and its daemons are stopped after them
+   ok: setup builds capped; the device setup and the close free memory with make-room, never with xcrun on Linux
+   ok: every agent is told never to touch the computer itself
+   ok: one emulator command on every OS (flags, GPU and gate decided by pipeline.mjs)
+   ok: senior QA continues a stopped attempt: scenarios recorded as done per device, skipped on restart
+   ok: a restarted explorer skips the nodes it already saw on its device
+   ok: after a launch wait-app, never a fixed pause
+   ok: a problem is filed for the platform it happens on; the report leaves out one that did not run
+   ok: no prompt carries an unfilled ${…}
+
+## audit: low memory → one iOS runner; senior QA on the iPhone SE only
+setup | map | devices | explore setup | explore 1 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=3
+   ok: one runner; the one senior QA simulator is the smallest iPhone and runs every iOS scenario
+
+## audit: two simulators → scenarios split in two
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: the SE and the Pro Max split the scenarios
+
+## audit: no Mac (Linux) → Android only
+setup | map | devices | explore setup | explore 1 | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=3
+   ok: explore and every test on the Android emulator
+   ok: no iPhone: the two checks that need no device run all the same, the probes merged from their own start commit
+   ok: Android senior QA runs every scenario; the baselines are the emulator's
+
+## audit: Linux with room for 3 emulators → Android work split across them
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | android setup A1 | test A1 Android runner 1 | test A1 Android runner 2 | merge rA1 | senior QA Android setup | senior QA Android 1 | senior QA Android 2 | senior QA Android 3 | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: explorers: one per emulator the setup started, at the same time (the count asked for = the branches, at most 3)
+   ok: flow tests: one shard per emulator, each in its own worktree on its own serial; an empty shard runs nothing
+   ok: no runner stops the others' Gradle builds: it is stopped once, after the merge of their branches
+   ok: senior QA: the 11 scenarios split across the 3 emulators, each once; built once by its setup, never by a tester
+   ok: by-hand work gates on the emulator alone, test runs on an emulator with a build beside it
+   ok: no emulator: no Android runner or tester runs, and section 8 says why
+   ok: a failed flow-test setup: senior QA runs, the devices name the emulator, and the platform note points at a real section 8 line
+
+## audit: explore setup fails → no explorers; no baselines recorded; logged
+setup | map | devices | explore setup | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: the writers still run; exploring is skipped and says why
+
+## audit: the tests gate fails → no device testing, the report is still written
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: stops testing; the report says only what ran
+
+## audit: fewer flow files than runners → no runner without tests
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: an empty shard starts no runner and is not merged
+
+## audit: no iPhone 17 could be made → the SE explores
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: explore uses the SE; no command with an empty device
+   ok: free text becomes a note every agent reads; it is still the audit
+
+## fix: everything fixed
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: the fix stage ends done with cleanup and release
+   ok: setup refuses unless the code is what the audit tested; marks the stage; resumes the clock
+   ok: fix setup builds the app itself without asking
+   ok: no re-mapping, re-exploring, re-writing or re-auditing
+   ok: fixes first, then only the iOS tests the fixes affect since the audit's run
+   ok: Android: only what changed since the audit's Android run
+   ok: the consistency check on every baseline device at once, against the audit's baseline
+   ok: final: code fixes, the consistency check, the verdict, then the separate script checks
+   ok: done: full cleanup; the same report now shows each fix
+   ok: no undefined/NaN in any prompt 
+   ok: the planner routes every problem the report lists, minor included, and settles every failing test no finding explains
+   ok: a runner confirms a pending fix on its own device, for that platform only
+   ok: the final steps fix whatever is still open and confirm every waiting fix on its device; pass needs nothing left
+   ok: the fix stage returns the report's summary and what to tell the user — fix-app has something to show word for word
+   ok: the word fix selects the fix stage
+
+## audit: Linux without KVM → no emulator boot is tried; the report says why
+setup | map | devices | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | audit report + close
+→ stage=audit done=true maxParallel=2
+   ok: the acceleration check runs first; without it nothing waits on a boot, the widget tests still run, and section 8 of the report gives the reason
+
+## fix: no device → the fixes still run once, proven by widget tests
+setup | plan fixes r1 | report + cleanup + release
+→ stage=fix done=false maxParallel=1
+   ok: fixers run, device re-runs are skipped and recorded; not done
+   ok: fix setup: the device lock first, so its build's daemons are stopped as it ends
+   ok: the fix stage sets uncommitted work aside before its audit check, instead of refusing
+
+## fix: the code changed since the audit → refused
+setup
+→ stage=fix done=false maxParallel=1
+   ok: nothing runs when audit check refuses
+
+## fix: two lanes in parallel → round 2 re-runs only the affected tests
+setup | devices | plan fixes r1 | fix r1 lane1 | fix r1 lane2 | merge fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | plan fixes r2 | test setup r2 | test r2 iOS runner 1 | test r2 iOS runner 2 | test r2 iOS runner 3 | merge r2 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: the two lanes are fixed at the same time
+   ok: each lane fixes in its own worktree and proves no regression against the round's one "before" report
+   ok: the widget suite before a round runs once, in the planner, not once per lane
+   ok: the planner shuts the devices down before the lanes, then sizes them — no emulator holding memory and 3 cores while no device is used
+   ok: fixers record the cause and fix, never resolve: each fix waits for its check on a simulator
+   ok: each fixer looks for the same problem next to its fix and files and fixes what a test shows
+   ok: the lanes are merged each against its own files; an unmerged lane's findings are reopened
+   ok: a fix whose test still fails on the device is reopened
+   ok: round 2 fixes again and runs only the affected tests; no Android before the iOS phase ends
+
+## fix: fixes waiting for their device check → re-checked on the device each names
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | recheck r1 ios-17 | recheck r1 ios-se | recheck r1 ios-pro-max | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: after the merge, one iPhone at a time; resolved → no extra round
+   ok: each re-check does the checks naming its own device at the text size named, the iPhone 17 also any flow test no runner ran
+
+## fix: round 2 changes nothing → stops, not done
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | plan fixes r2 | test setup r2 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=false maxParallel=3
+   ok: no re-run without a change; Android still runs; not done
+
+## fix: an Android-only defect → fixed, then re-checked on iOS
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | plan fixes rA1 | fix rA1 lane1 | merge fixes rA1 | android setup A2 | test A2 Android runner | iOS cross-check setup | test iOS cross-check | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: Android round 2 runs only the tests of the changed nodes
+   ok: the emulator stopped; the iPhone 17 runs only what the Android fixes touched
+   ok: the final audit compares iOS with the cross-check; done
+   ok: the final audit boots its iPhone first — the lanes before it ran with every device shut down
+
+## fix: the Android lanes cannot fix the rest → no endless Android rounds
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | plan fixes rA1 | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=false maxParallel=3
+   ok: nothing a lane can fix → one Android round, not done
+
+## fix: consistency setup fails → not done; the final audit is told
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=false maxParallel=3
+   ok: without the consistency check the fix stage is not done
+
+## fix: the audit took no baselines → not done
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=false maxParallel=3
+   ok: nothing proves the fixed screens look as before → not done
+
+## fix: a weak final check → not done
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | android setup A1 | test A1 Android runner | iOS cross-check setup | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=false maxParallel=3
+   ok: not done when the app's own tests got worse; the runner branches stay
+
+## fix: no Android emulator → not done
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=false maxParallel=3
+   ok: an app with Android is not done without its Android pass
+
+## audit: an Android-only app on a Mac → no iOS step, iOS not applicable, no iOS problem
+setup | map | devices | explore setup | explore 1 | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=3
+   ok: an app with no ios/ project runs everything on Android
+   ok: iOS is recorded as not part of the app — not as untested, and never as a problem
+   ok: the run says why iOS is absent; no build failure is invented for it
+   ok: setup builds a platform only when the app has it and this computer can build it, decided by the script
+
+## fix: an iOS-only app → no Android step, and done without one
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: an app with no android/ project is done without an Android pass
+
+## audit: the app has iOS but this computer has no Xcode → iOS not tested, said plainly, not a problem
+setup | map | devices | explore setup | explore 1 | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=3
+   ok: a missing Xcode is "not tested here" with the reason, in the report — never a finding
+
+## audit: the app has Android but this computer has no Android SDK → Android not tested, not a problem
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: a missing Android SDK is "not tested here", never a build failure
+   ok: no room beside the iPhone: the probes run after its tests and the suspects after senior QA, never beside
+   ok: no device for exploring: said before the test writers finish, in the log and section 8, with why
+   ok: and the checks that need no device still run
+   ok: busy devices: the reason the run recorded
+   ok: the probes need no device: they run and merge from their own start commit
+   ok: fix-app shows the refusal as the run gives it
+   ok: every agent files a finding with its platform, and records a setup limit with untested
+   ok: too little memory, too little disk, or a failed boot is "not tested", never a problem in the app
+   ok: a real build failure names its platform
+   ok: a layout suspect its tests disprove is not filed as a problem
+
+## fix: the app has Android, this computer has no Android SDK → the fix stage can still finish
+setup | devices | plan fixes r1 | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | merge r1 | final fixes | consistency setup | consistency ios-17 | consistency ios-se | consistency ios-pro-max | final audit + fix | final checks | report + cleanup + release
+→ stage=fix done=true maxParallel=3
+   ok: an Android pass this computer cannot run never blocks done — the report says Android was not tested here
+   ok: a device phase that ran nothing leaves no base: the fix stage then runs every Android flow test; the report says the flow tests did not run
+   ok: no earlier Android run to compare with: the first Android round runs all of them
+   ok: a tool that would not install is a setup limit in the report, not "the critical problem in section 3"
+   ok: the final audit stops its daemons; a device that will not come back after a reset is "not tested", not an app hang
+   ok: each consistency checker files on the platform of its own device
+
+## audit: not even one iPhone fits with the reserve kept free → iOS not tested here, with the figures
+setup | map | devices | explore setup | explore 1 | write b1 | write b2 | tests gate | test-quality probes | layout suspects | merge r1 | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=3
+   ok: no iPhone simulator is booted into the reserve; Android still runs
+   ok: the report gives the figures capacity reported, each part named, an estimate called one — a limit of this computer, not a problem in the app
+   ok: the device setup asks the script, field by field: the iPhones sized for their flow tests with the probes beside them, and the writers
+   ok: the fix stage charges only what it runs
+   ok: never more simulators at once than fit: the third baseline device is checked in a second batch
+   ok: the next batch frees the previous one first and does not build again; all three are compared, done
+   ok: with one iPhone fitting, never two compared at once
+   ok: the planner measures; two lanes run together, the third after them
+   ok: all three lanes run together when they fit
+   ok: nothing the project or the setup agent reports turns tablets on; every agent is told the run is phones only
+   ok: "tablets" → audit, tablet sizes on
+   ok: "fix tablets" → fix, tablet sizes off
+   ok: "{"tablets":true} focus on checkout" → audit, tablet sizes on, note "focus on checkout"
+   ok: "tablets focus on checkout" → audit, tablet sizes on, note "focus on checkout"
+   ok: "this app supports iPad" → audit, tablet sizes off, note "this app supports iPad"
+   ok: "{"tablets":"true"}" → audit, tablet sizes on
+   ok: a note that mentions iPad never turns tablets on, and the run says so
+   ok: every fix-stage agent knows the audit tested tablet sizes
+   ok: the fix stage never tests a scope the audit did not
+   ok: all 304 commands in the prompts pass the guard
+   ok: no {"tablets":true}: tablet sizes are never tested, whatever the project declares
+   ok: an explicit {"tablets":true} is the only way tablet sizes run
+
+## audit: plain test-app, a phone connected → the phone, not the emulator
+setup | map | devices | explore setup | explore 1 | explore 2 | write b1 | write b2 | tests gate | test setup r1 | test r1 iOS runner 1 | test r1 iOS runner 2 | test r1 iOS runner 3 | test-quality probes | merge r1 | senior QA setup | senior QA 1 | senior QA 2 | senior QA 3 | layout suspects | android setup A1 | test A1 Android runner | senior QA Android setup | senior QA Android | audit report + close
+→ stage=audit done=true maxParallel=4
+   ok: the device step looks for a phone first (saving its settings), and makes the emulator only when none is listed
+   ok: no prompt starts or kills an emulator
+   ok: before the build: the phone is still connected, and the build has the memory it needs — else not tested, with why
+   ok: a stuck app on the phone: reinstall, never device-reset
+   ok: a cabled phone runs the no-connection scenario
+   ok: the audit records which phone it used, for the fix stage
+   ok: the report names the phone, never as an emulator
+   ok: the run says up front what it does to a phone, then which device it took
+   ok: no undefined/NaN in any prompt (phone)
+   ok: no phone → the emulator, and the log says why
+   ok: test-app phone = test-app
+   ok: a phone plugged in only to charge can be left alone
+   ok: a missing named phone is said plainly in the report and the log; nothing falls back to the emulator
+   ok: turning Wi-Fi off never cuts the test's own connection
+   ok: the fix stage compares on the device the audit photographed
+   ok: the fix stage never switches device
+   ok: all 294 commands in the phone prompts pass the guard
+   ok: an unknown stage is refused
+exit 0

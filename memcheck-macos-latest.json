@@ -1,0 +1,51 @@
+{
+  "os": "darwin",
+  "arch": "arm64",
+  "node": "v22.23.3",
+  "totalMB": 14336,
+  "limitMB": null,
+  "results": [
+    {
+      "name": "macOS: the figure is free + file-backed + purgeable pages, never memory in use",
+      "ok": true,
+      "detail": {
+        "availableMB": 9048,
+        "totalMB": 14336,
+        "activeInactiveWiredMB": 9318
+      }
+    },
+    {
+      "name": "the figure drops by about 1024 MB while a process holds 1024 MB, and comes back after",
+      "ok": true,
+      "detail": {
+        "beforeMB": 9048,
+        "duringMB": 8011,
+        "afterMB": 9051,
+        "heldMB": 1024
+      }
+    },
+    {
+      "name": "one process holding 400 MB measures about 400 MB",
+      "ok": true,
+      "detail": {
+        "measuredMB": 413
+      }
+    },
+    {
+      "name": "a process holding 400 MB with a child holding 200 MB measures about 600 MB as a tree",
+      "ok": true,
+      "detail": {
+        "measuredMB": 626
+      }
+    },
+    {
+      "name": "a test run for one device: its flutter tool measured (about 300 MB), another device's run 0",
+      "ok": true,
+      "detail": {
+        "measuredMB": 313,
+        "otherDeviceMB": 0
+      }
+    }
+  ],
+  "ok": true
+}

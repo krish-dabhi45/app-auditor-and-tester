@@ -1,0 +1,51 @@
+{
+  "os": "win32",
+  "arch": "x64",
+  "node": "v22.23.3",
+  "totalMB": 8187,
+  "limitMB": null,
+  "results": [
+    {
+      "name": "Windows: the figure is the smaller of available RAM and available commit (performance counters)",
+      "ok": true,
+      "detail": {
+        "availableMB": 5721,
+        "countersAvailableMB": 5722,
+        "countersCommitAvailableMB": 7837
+      }
+    },
+    {
+      "name": "the figure drops by about 1024 MB while a process holds 1024 MB, and comes back after",
+      "ok": true,
+      "detail": {
+        "beforeMB": 5733,
+        "duringMB": 4699,
+        "afterMB": 5736,
+        "heldMB": 1024
+      }
+    },
+    {
+      "name": "one process holding 400 MB measures about 400 MB",
+      "ok": true,
+      "detail": {
+        "measuredMB": 418
+      }
+    },
+    {
+      "name": "a process holding 400 MB with a child holding 200 MB measures about 600 MB as a tree",
+      "ok": true,
+      "detail": {
+        "measuredMB": 636
+      }
+    },
+    {
+      "name": "a test run for one device: its flutter tool measured (about 300 MB), another device's run 0",
+      "ok": true,
+      "detail": {
+        "measuredMB": 316,
+        "otherDeviceMB": 0
+      }
+    }
+  ],
+  "ok": true
+}

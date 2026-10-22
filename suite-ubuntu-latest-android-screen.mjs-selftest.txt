@@ -1,0 +1,2 @@
+android-screen selftest ok
+exit 0

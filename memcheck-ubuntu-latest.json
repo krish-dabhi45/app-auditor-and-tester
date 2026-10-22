@@ -1,0 +1,51 @@
+{
+  "os": "linux",
+  "arch": "x64",
+  "node": "v22.23.3",
+  "totalMB": 7938,
+  "limitMB": null,
+  "results": [
+    {
+      "name": "Linux: the figure is what `free` calls available",
+      "ok": true,
+      "detail": {
+        "availableMB": 6857,
+        "freeAvailableMB": 6857,
+        "totalMB": 7938
+      }
+    },
+    {
+      "name": "the figure drops by about 1024 MB while a process holds 1024 MB, and comes back after",
+      "ok": true,
+      "detail": {
+        "beforeMB": 6857,
+        "duringMB": 5858,
+        "afterMB": 6744,
+        "heldMB": 1024
+      }
+    },
+    {
+      "name": "one process holding 400 MB measures about 400 MB",
+      "ok": true,
+      "detail": {
+        "measuredMB": 425
+      }
+    },
+    {
+      "name": "a process holding 400 MB with a child holding 200 MB measures about 600 MB as a tree",
+      "ok": true,
+      "detail": {
+        "measuredMB": 639
+      }
+    },
+    {
+      "name": "a test run for one device: its flutter tool measured (about 300 MB), another device's run 0",
+      "ok": true,
+      "detail": {
+        "measuredMB": 343,
+        "otherDeviceMB": 0
+      }
+    }
+  ],
+  "ok": true
+}
