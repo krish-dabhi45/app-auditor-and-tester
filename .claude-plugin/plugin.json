@@ -1,6 +1,6 @@
 {
   "name": "app-auditor-and-tester",
-  "version": "0.24.1",
+  "version": "0.24.2",
   "description": "Audits an existing Flutter app with no input — maps it into a tree, explores every node, size-matrix and device flow tests on every phone and text size, real-user journeys on iOS and Android — into a plain-words report for your head; with /app-auditor-and-tester:fix-app, fixes every problem the report lists (critical, major and minor) and what it finds next to each fix, on a branch, each fix proven by a test and confirmed on a simulator or emulator, with a visual-consistency check",
   "author": {
     "name": "mach"
