@@ -13,15 +13,15 @@ Install or update the app-auditor-and-tester plugin into the current project, fr
    bash -c 'C=$(command -v claude || ls -d "$HOME"/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude* 2>/dev/null | sort -V | tail -1); [ -n "$C" ] || { echo "error: no Claude Code binary on PATH or in ~/.vscode/extensions"; exit 1; }; "$C" plugin marketplace list'
    ```
 
-   If it lists `app-auditor-and-tester-dev` (or a marketplace the user named), use that name below. If it lists no app-auditor-and-tester marketplace, this machine has never had the plugin — stop and tell the user: "app-auditor-and-tester isn't on this machine yet. Do the one-time install in INSTALL.md, \"Setup — from GitHub, no clone\": type /plugins → Marketplaces tab → add `krish-dabhi45/app-auditor-and-tester` → Plugins tab → app-auditor-and-tester → Install → Install for this project. After that, /install-app-auditor-and-tester updates it." Do not add a marketplace yourself.
+   If it lists `app-auditor-and-tester-dev` (or a marketplace the user named), use that name below. If it lists no app-auditor-and-tester marketplace, this machine has never had the plugin — stop and tell the user: "app-auditor-and-tester isn't on this machine yet. Do the one-time install (https://github.com/krish-dabhi45/app-auditor-and-tester/blob/main/INSTALL.md, \"Setup — from GitHub, no clone\"): type /plugins → Marketplaces tab → add `krish-dabhi45/app-auditor-and-tester` → Plugins tab → app-auditor-and-tester → Install → Install for this project. After that, /install-app-auditor-and-tester updates it." Do not add a marketplace yourself.
 
-2. Update it (replace both `<marketplace name>` with the name from step 1):
+2. Install or update it (replace `<marketplace name>` with the name from step 1):
 
    ```sh
-   bash -c 'C=$(command -v claude || ls -d "$HOME"/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude* 2>/dev/null | sort -V | tail -1); "$C" plugin marketplace update <marketplace name> && "$C" plugin install app-auditor-and-tester@<marketplace name> --scope project'
+   bash -c 'C=$(command -v claude || ls -d "$HOME"/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude* 2>/dev/null | sort -V | tail -1); M=<marketplace name>; "$C" plugin marketplace update "$M" || exit 1; if grep -q "\"app-auditor-and-tester@$M\": *true" .claude/settings.json 2>/dev/null; then "$C" plugin update "app-auditor-and-tester@$M" --scope project; else "$C" plugin install "app-auditor-and-tester@$M" --scope project; fi'
    ```
 
-   (`install` on a plugin already installed in this project updates it to what the marketplace just reported; it is not an error if it says the plugin is already installed at the latest version.)
+   (`plugin install` does not upgrade a plugin that is already installed — it only says "already installed" — so a project that already has it in `.claude/settings.json` gets `plugin update`, which does. `already at the latest version` is a success, not an error.)
 
 3. Show the user the command output.
    - If it succeeded, tell the user: "Reload this window (Cmd+Shift+P → Developer: Reload Window), start a new chat, then type /app-auditor-and-tester:test-app."

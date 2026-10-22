@@ -37,7 +37,7 @@ vscode://anthropic.claude-code/install-plugin?plugin=app-auditor-and-tester&mark
 
 The extension fetches the repo into its own plugin cache (`~/.claude/plugins/cache/app-auditor-and-tester-dev/app-auditor-and-tester/<version>/`); nothing is cloned into a folder you manage. On the first chat, the plugin's `SessionStart` hook (`scripts/self-configure.mjs`) does what `install.sh` does for a clone: writes this machine's Flutter, Android SDK, Java and emulator image into the cached `workflows/test-app.js`, and copies `setup/install-app-auditor-and-tester/SKILL.md` to `~/.claude/skills/install-app-auditor-and-tester/` so `/install-app-auditor-and-tester` exists from then on. It does not print `install.sh`'s WARNING lines and does not pre-install Maestro (the first Android run installs it).
 
-**Another app on the same machine:** open that app's folder in VS Code and type `/install-app-auditor-and-tester` (or `/plugins` → Plugins tab → Install for this project). The plugin is enabled per app (`<app>/.claude/settings.json`).
+**Another app on the same machine:** open that app's folder in VS Code and type `/install-app-auditor-and-tester` (or `/plugins` → Plugins tab → Install for this project). The plugin is enabled per app (`<app>/.claude/settings.json`). The command exists once a chat has started in an app with version 0.24.0 or later (the hook writes it), or once `install.sh` has run; see "Update the plugin" if it is not in the `/` list.
 
 ## Setup — from a local clone (3 commands)
 
@@ -88,9 +88,15 @@ In VS Code, with the app's folder open, type in the Claude Code panel:
 /install-app-auditor-and-tester
 ```
 
-It finds Claude Code's binary (PATH first, else the newest one under `~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/`, the same lookup `install.sh` uses) and runs `plugin marketplace update app-auditor-and-tester-dev` + `plugin install app-auditor-and-tester@app-auditor-and-tester-dev --scope project`. The same command works whether the marketplace is the GitHub repo or a local clone; with a clone, `git pull` it first. A new version reaches other machines only once it is pushed to GitHub's `main` branch, with a higher `version` in `.claude-plugin/plugin.json` (Claude Code keeps the cached copy while the version stays the same). By hand instead: `/plugins` → Marketplaces tab → refresh icon on `app-auditor-and-tester-dev`. Then reload the window (Cmd+Shift+P → Developer: Reload Window) and start a new chat.
+It finds Claude Code's binary (PATH first, else the newest one under `~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/`, the same lookup `install.sh` uses) and runs `plugin marketplace update app-auditor-and-tester-dev`, then `plugin update app-auditor-and-tester@app-auditor-and-tester-dev --scope project` if the app's `.claude/settings.json` already has the plugin, else `plugin install … --scope project` (`plugin install` alone never upgrades an installed plugin). The same command works whether the marketplace is the GitHub repo or a local clone; with a clone, `git pull` it first. A new version reaches other machines only once it is pushed to GitHub's `main` branch, with a higher `version` in `.claude-plugin/plugin.json` (Claude Code keeps the cached copy while the version stays the same). By hand instead: `/plugins` → Marketplaces tab → refresh icon on `app-auditor-and-tester-dev`. Then reload the window (Cmd+Shift+P → Developer: Reload Window) and start a new chat.
 
-`/install-app-auditor-and-tester` is a personal command at `~/.claude/skills/install-app-auditor-and-tester/SKILL.md`, available in every VS Code window. If it is missing, the plugin's `SessionStart` hook writes it back the next time a chat starts in any app with the plugin installed.
+`/install-app-auditor-and-tester` is a personal command at `~/.claude/skills/install-app-auditor-and-tester/SKILL.md`, available in every VS Code window. It is written by the plugin's `SessionStart` hook (version 0.24.0 and later) when a chat starts in an app that has the plugin, and by `install.sh`. Apps installed before 0.24.0 have no hook, so on such a machine the command is not there until you put it in place once — from a clone:
+
+```sh
+mkdir -p ~/.claude/skills/install-app-auditor-and-tester && cp ~/app-auditor-and-tester/setup/install-app-auditor-and-tester/SKILL.md ~/.claude/skills/install-app-auditor-and-tester/
+```
+
+or without one: `/plugins` → Plugins tab → `app-auditor-and-tester` → Update, then start a new chat in that app (the hook writes it). Either way, start a new chat to see it in the `/` list.
 
 From a local clone, the terminal way still works:
 

@@ -24,6 +24,9 @@ for t in node npx git; do command -v "$t" >/dev/null || { echo "error: $t not fo
 # The workflow's defaults (this folder, Flutter, Android SDK, Java, emulator image) for this machine — WARNING lines name what is missing.
 node "$PLUGIN_DIR/scripts/configure.mjs" || { echo "error: could not configure workflows/test-app.js" >&2; exit 1; }
 # Maestro for android-screen's read_screen (Android screen reads); a run installs it too, so a failure here is only a warning
+# /install-app-auditor-and-tester, the personal command that updates the plugin from VS Code (the SessionStart hook also writes it)
+mkdir -p "$HOME/.claude/skills/install-app-auditor-and-tester" &&
+  cp "$PLUGIN_DIR/setup/install-app-auditor-and-tester/SKILL.md" "$HOME/.claude/skills/install-app-auditor-and-tester/SKILL.md"
 node "$PLUGIN_DIR/scripts/pipeline.mjs" maestro-install || echo "warning: Maestro not installed now — the first Android run installs it" >&2
 [ -f "$PROJECT/pubspec.yaml" ] || echo "warning: $PROJECT has no pubspec.yaml — the run needs an existing Flutter app there"
 if [ "$(uname -s)" = Darwin ]; then
