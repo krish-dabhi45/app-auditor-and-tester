@@ -16,7 +16,30 @@ Don't have one of these yet? Install it from its own source, not from this plugi
 
 You do **not** need to pre-install a specific Android system image, platform or build-tools package, accept the SDK licenses, or have CocoaPods already working — the run installs those itself when it hits a build or emulator step that needs one (see "What the run handles by itself" below). The one thing it genuinely cannot install for you is Xcode: Apple ships it only through the App Store, with a human signed in.
 
-## Setup — 3 commands
+## Setup — from GitHub, no clone (VS Code)
+
+The repo `krish-dabhi45/app-auditor-and-tester` is **private**, so the machine needs git access to it first: an SSH key that authenticates to github.com, or `gh auth login` for HTTPS. On a brand-new machine, run `ssh -T git@github.com` once so github.com's host key is trusted. No terminal and no `claude` command are needed after that — the VS Code extension carries its own copy of Claude Code.
+
+Once per machine, with your app's folder open in VS Code:
+
+1. Open the Claude Code panel and type `/plugins`. The **Manage plugins** dialog opens.
+2. **Marketplaces** tab → enter `krish-dabhi45/app-auditor-and-tester` → add it. It registers as `app-auditor-and-tester-dev` (the name in `.claude-plugin/marketplace.json`).
+3. **Plugins** tab → `app-auditor-and-tester` → **Install** → **Install for this project**.
+4. Start a new chat.
+
+Or, instead of steps 1–3, paste this into a browser's address bar and press Return; the browser asks to open VS Code, and the same dialog opens on the plugin, asking first to add the marketplace and then for the scope (pick **Install for this project**):
+
+```text
+vscode://anthropic.claude-code/install-plugin?plugin=app-auditor-and-tester&marketplace=krish-dabhi45/app-auditor-and-tester
+```
+
+(GitHub strips `vscode://` links from Markdown, which is why it's in a code block and has to be pasted.)
+
+The extension fetches the repo into its own plugin cache (`~/.claude/plugins/cache/app-auditor-and-tester-dev/app-auditor-and-tester/<version>/`); nothing is cloned into a folder you manage. On the first chat, the plugin's `SessionStart` hook (`scripts/self-configure.mjs`) does what `install.sh` does for a clone: writes this machine's Flutter, Android SDK, Java and emulator image into the cached `workflows/test-app.js`, and copies `setup/install-app-auditor-and-tester/SKILL.md` to `~/.claude/skills/install-app-auditor-and-tester/` so `/install-app-auditor-and-tester` exists from then on. It does not print `install.sh`'s WARNING lines and does not pre-install Maestro (the first Android run installs it).
+
+**Another app on the same machine:** open that app's folder in VS Code and type `/install-app-auditor-and-tester` (or `/plugins` → Plugins tab → Install for this project). The plugin is enabled per app (`<app>/.claude/settings.json`).
+
+## Setup — from a local clone (3 commands)
 
 ```sh
 git clone https://github.com/krish-dabhi45/app-auditor-and-tester.git ~/app-auditor-and-tester
@@ -58,6 +81,18 @@ Watch it run: `.pipeline/PROGRESS.md` (current step), `.pipeline/TREE.md` (scree
 `continue` or `resume` in the chat resumes a stopped run; the fix stage starts only with `/app-auditor-and-tester:fix-app`.
 
 ## Update the plugin
+
+In VS Code, with the app's folder open, type in the Claude Code panel:
+
+```
+/install-app-auditor-and-tester
+```
+
+It finds Claude Code's binary (PATH first, else the newest one under `~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/`, the same lookup `install.sh` uses) and runs `plugin marketplace update app-auditor-and-tester-dev` + `plugin install app-auditor-and-tester@app-auditor-and-tester-dev --scope project`. The same command works whether the marketplace is the GitHub repo or a local clone; with a clone, `git pull` it first. A new version reaches other machines only once it is pushed to GitHub's `main` branch, with a higher `version` in `.claude-plugin/plugin.json` (Claude Code keeps the cached copy while the version stays the same). By hand instead: `/plugins` → Marketplaces tab → refresh icon on `app-auditor-and-tester-dev`. Then reload the window (Cmd+Shift+P → Developer: Reload Window) and start a new chat.
+
+`/install-app-auditor-and-tester` is a personal command at `~/.claude/skills/install-app-auditor-and-tester/SKILL.md`, available in every VS Code window. If it is missing, the plugin's `SessionStart` hook writes it back the next time a chat starts in any app with the plugin installed.
+
+From a local clone, the terminal way still works:
 
 ```sh
 git -C ~/app-auditor-and-tester checkout -- workflows/test-app.js   # drops the machine paths install.sh wrote in, so the pull below doesn't conflict
@@ -114,5 +149,7 @@ Shared with the app-factory plugin under the same lock (`~/.app-factory/devices.
 ```sh
 claude plugin uninstall app-auditor-and-tester@app-auditor-and-tester-dev --scope project
 claude plugin marketplace remove app-auditor-and-tester-dev   # only if no other app uses it
+rm -r ~/.claude/skills/install-app-auditor-and-tester         # after the two lines above: while any app still has the plugin, its SessionStart hook writes this back
 ```
+No `claude` on PATH (VS Code only): `/plugins` → Plugins tab → `app-auditor-and-tester` → Uninstall, then Marketplaces tab → remove `app-auditor-and-tester-dev`.
 The run's own files stay until you delete them: `.pipeline/`, `test/app_auditor_and_tester/`, `integration_test/app_auditor_and_tester/`, and the branch `app-auditor-and-tester`.

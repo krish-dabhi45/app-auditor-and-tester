@@ -1,6 +1,18 @@
 {
-  "description": "app-auditor-and-tester: desktop notification when Claude needs you or has finished (macOS, Linux, Windows; quiet while your own notification hook is set); refuses shell commands that can crash, hang or power off the computer (sudo, kill/pkill/killall/taskkill, reboot/shutdown, systemctl, swapoff, drop_caches, sysctl -w, …); replaces stored API key values in Bash/Read/Grep output with their names; caps large Bash outputs of its own run's agents",
+  "description": "app-auditor-and-tester: on every session start, points the plugin at this machine's Flutter/Android SDK/Java and installs /install-app-auditor-and-tester if missing (no git clone; the same from a GitHub-source install); desktop notification when Claude needs you or has finished (macOS, Linux, Windows; quiet while your own notification hook is set); refuses shell commands that can crash, hang or power off the computer (sudo, kill/pkill/killall/taskkill, reboot/shutdown, systemctl, swapoff, drop_caches, sysctl -w, …); replaces stored API key values in Bash/Read/Grep output with their names; caps large Bash outputs of its own run's agents",
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/self-configure.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Bash|Read|Grep",

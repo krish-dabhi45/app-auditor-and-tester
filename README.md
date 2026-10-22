@@ -48,6 +48,10 @@ Not done on purpose: adding landscape the app lacks, enlarging small tap targets
 
 ## Install
 
+No clone, in VS Code (needs git access to this private repo): `/plugins` → Marketplaces tab → add `krish-dabhi45/app-auditor-and-tester` → Plugins tab → `app-auditor-and-tester` → Install → Install for this project. Updates afterwards: `/install-app-auditor-and-tester` in the chat.
+
+From a local clone:
+
 ```sh
 git clone https://github.com/krish-dabhi45/app-auditor-and-tester.git ~/app-auditor-and-tester
 ~/app-auditor-and-tester/install.sh ~/projects/my_app
@@ -82,6 +86,8 @@ Then, in a new Claude Code chat in that app: `/app-auditor-and-tester:test-app`.
 | `.github/workflows/emulator.yml` | Runs `emucheck.mjs` on a Linux runner with KVM: v0.15's setup, this one, and this one on 1 CPU |
 | `scripts/notify.mjs`, `hooks/hooks.json` | Desktop notification when Claude needs you |
 | `scripts/run-report.mjs`, `scripts/configure.mjs` | Run measurement; this machine's paths |
+| `scripts/self-configure.mjs` + `hooks/hooks.json` `SessionStart` | On every chat start: `configure.mjs`'s paths written into this install's own `workflows/test-app.js` (a clone or the GitHub install's cache copy), and `setup/install-app-auditor-and-tester/SKILL.md` copied to `~/.claude/skills/` if missing or changed. Never blocks a session. `node scripts/self-configure.mjs selftest` |
+| `setup/install-app-auditor-and-tester/SKILL.md` | `/install-app-auditor-and-tester` — install or update the plugin in the open project from its marketplace |
 
 ## Memory: 1 GB always stays free on Linux and Windows (none on macOS), the rest is used
 
