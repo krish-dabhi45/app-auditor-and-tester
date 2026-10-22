@@ -88,7 +88,14 @@ In VS Code, with the app's folder open, type in the Claude Code panel:
 /install-app-auditor-and-tester
 ```
 
-It finds Claude Code's binary (PATH first, else the newest one under `~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/`, the same lookup `install.sh` uses) and runs `plugin marketplace update app-auditor-and-tester-dev`, then `plugin update app-auditor-and-tester@app-auditor-and-tester-dev --scope project` if the app's `.claude/settings.json` already has the plugin, else `plugin install … --scope project` (`plugin install` alone never upgrades an installed plugin). The same command works whether the marketplace is the GitHub repo or a local clone; with a clone, `git pull` it first. A new version reaches other machines only once it is pushed to GitHub's `main` branch, with a higher `version` in `.claude-plugin/plugin.json` (Claude Code keeps the cached copy while the version stays the same). By hand instead: `/plugins` → Marketplaces tab → refresh icon on `app-auditor-and-tester-dev`. Then reload the window (Cmd+Shift+P → Developer: Reload Window) and start a new chat.
+It finds Claude Code's binary (PATH first, else the newest one under `~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/`, the same lookup `install.sh` uses) and runs, if the app's `.claude/settings.json` already has the plugin, `plugin marketplace update <that marketplace>` + `plugin update app-auditor-and-tester@<that marketplace> --scope project` (`plugin install` alone never upgrades an installed plugin); otherwise `plugin marketplace update app-auditor-and-tester-dev` + `plugin install app-auditor-and-tester@app-auditor-and-tester-dev --scope project`. The same command works whether the marketplace is the GitHub repo or a local clone; with a clone, update the clone first:
+
+```sh
+git -C ~/app-auditor-and-tester checkout -- workflows/test-app.js   # drops the machine paths install.sh wrote in, so the pull doesn't conflict
+git -C ~/app-auditor-and-tester pull
+```
+
+A new version reaches other machines only once it is pushed to GitHub's `main` branch, with a higher `version` in `.claude-plugin/plugin.json` (Claude Code keeps the cached copy while the version stays the same). Then reload the window (Cmd+Shift+P → Developer: Reload Window) and start a new chat.
 
 `/install-app-auditor-and-tester` is a personal command at `~/.claude/skills/install-app-auditor-and-tester/SKILL.md`, available in every VS Code window. It is written by the plugin's `SessionStart` hook (version 0.24.0 and later) when a chat starts in an app that has the plugin, and by `install.sh`. Apps installed before 0.24.0 have no hook, so on such a machine the command is not there until you put it in place once — from a clone:
 
@@ -96,7 +103,7 @@ It finds Claude Code's binary (PATH first, else the newest one under `~/.vscode/
 mkdir -p ~/.claude/skills/install-app-auditor-and-tester && cp ~/app-auditor-and-tester/setup/install-app-auditor-and-tester/SKILL.md ~/.claude/skills/install-app-auditor-and-tester/
 ```
 
-or without one: `/plugins` → Plugins tab → `app-auditor-and-tester` → Update, then start a new chat in that app (the hook writes it). Either way, start a new chat to see it in the `/` list.
+An install from GitHub is 0.24.0 or later, so its hook writes the command on the first chat. Then start a new chat to see it in the `/` list.
 
 From a local clone, the terminal way still works:
 
